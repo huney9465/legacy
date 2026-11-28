@@ -10,6 +10,10 @@
 <meta name="mobile-web-app-capable" content="yes">
 <script>try{var t=localStorage.getItem('lm-theme')||'auto';document.documentElement.dataset.theme=t==='auto'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):t}catch(e){}</script>
 <script>window.LM_BASE=(window.LMNative&&LMNative.base&&LMNative.base())||'';</script>
+<!-- FIX: inside the APK the header / tab bar / mini player stay hidden until app.js knows whether you are logged in
+     (otherwise the Home frame flashed first and the login screen came a moment later). app.js removes the class. -->
+<script>try{if(window.LM_BASE)document.documentElement.classList.add('lm-boot')}catch(e){}</script>
+<style>html.lm-boot header.top,html.lm-boot nav.tabs,html.lm-boot #mini{visibility:hidden}html.lm-boot,html.lm-boot body{background:#07080b}</style>
 <link rel="stylesheet" href="/static/pwa/app.css?v=23.9">
 </head>
 <body>
