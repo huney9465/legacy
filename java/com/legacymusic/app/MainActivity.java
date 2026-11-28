@@ -523,86 +523,26 @@ public final class MainActivity extends AppCompatActivity {
         Code decompiled incorrectly, please refer to instructions dump.
         To view partially-correct add '--show-bad-code' argument
     */
-    public java.lang.String sha256Of(java.io.File r11) {
-        /*
-            r10 = this;
-            r0 = 0
-            r2 = 0
-            java.lang.String r1 = "SHA-256"
-            java.security.MessageDigest r3 = java.security.MessageDigest.getInstance(r1)     // Catch: java.lang.Throwable -> L61 java.lang.Exception -> L6f
-            java.io.FileInputStream r1 = new java.io.FileInputStream     // Catch: java.lang.Throwable -> L61 java.lang.Exception -> L6f
-            r1.<init>(r11)     // Catch: java.lang.Throwable -> L61 java.lang.Exception -> L6f
-            r2 = 65536(0x10000, float:9.18355E-41)
-            byte[] r2 = new byte[r2]     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-        L11:
-            int r4 = r1.read(r2)     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            if (r4 <= 0) goto L2c
-            r5 = 0
-            r3.update(r2, r5, r4)     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            goto L11
-        L1c:
-            r0 = move-exception
-        L1d:
-            java.lang.String r2 = "LMMain"
-            java.lang.String r3 = "sha256Of"
-            android.util.Log.w(r2, r3, r0)     // Catch: java.lang.Throwable -> L6d
-            java.lang.String r0 = ""
-            if (r1 == 0) goto L2b
-            r1.close()     // Catch: java.lang.Exception -> L69
-        L2b:
-            return r0
-        L2c:
-            byte[] r2 = r3.digest()     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            java.lang.StringBuilder r3 = new java.lang.StringBuilder     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            int r4 = r2.length     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            int r4 = r4 * 2
-            r3.<init>(r4)     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            int r4 = r2.length     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-        L39:
-            if (r0 >= r4) goto L55
-            r5 = r2[r0]     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            java.util.Locale r6 = java.util.Locale.US     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            java.lang.String r7 = "%02x"
-            r8 = 1
-            java.lang.Object[] r8 = new java.lang.Object[r8]     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            r9 = 0
-            java.lang.Byte r5 = java.lang.Byte.valueOf(r5)     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            r8[r9] = r5     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            java.lang.String r5 = java.lang.String.format(r6, r7, r8)     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            r3.append(r5)     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            int r0 = r0 + 1
-            goto L39
-        L55:
-            java.lang.String r0 = r3.toString()     // Catch: java.lang.Exception -> L1c java.lang.Throwable -> L6d
-            if (r1 == 0) goto L2b
-            r1.close()     // Catch: java.lang.Exception -> L5f
-            goto L2b
-        L5f:
-            r1 = move-exception
-            goto L2b
-        L61:
-            r0 = move-exception
-            r1 = r2
-        L63:
-            if (r1 == 0) goto L68
-            r1.close()     // Catch: java.lang.Exception -> L6b
-        L68:
-            throw r0
-        L69:
-            r1 = move-exception
-            goto L2b
-        L6b:
-            r1 = move-exception
-            goto L68
-        L6d:
-            r0 = move-exception
-            goto L63
-        L6f:
-            r0 = move-exception
-            r1 = r2
-            goto L1d
-        */
-        throw new UnsupportedOperationException("Method not decompiled: com.legacymusic.app.MainActivity.sha256Of(java.io.File):java.lang.String");
+    public java.lang.String sha256Of(java.io.File file) {
+        /* FIX: JADX stub (always threw UnsupportedOperationException) - this ran on a thread after the
+           update download finished and crashed the app. Rewritten by hand. */
+        java.io.FileInputStream in = null;
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            in = new java.io.FileInputStream(file);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            byte[] d = md.digest();
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte b : d) sb.append(String.format(java.util.Locale.US, "%02x", b & 0xff));
+            return sb.toString();
+        } catch (Throwable t) {
+            Log.w(TAG, "sha256Of", t);
+            return "";
+        } finally {
+            try { if (in != null) in.close(); } catch (Throwable ignored) { }
+        }
     }
 
     @Override // androidx.fragment.app.FragmentActivity, androidx.activity.ComponentActivity, android.app.Activity
