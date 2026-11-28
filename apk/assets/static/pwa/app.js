@@ -32,7 +32,7 @@
    NOTE: bump CV below together with APP_VERSION in pwa.py on every release. */
 (() => {
 'use strict';
-const CV = '23.9';
+const CV = '24.0';
 /* APK mode: the Android app bundles these files and talks to the server over HTTPS with a token (window.LM_BASE is set by its index.html).
    On the website / installed PWA LM_BASE is empty and everything works exactly as before (cookie login, same origin). */
 const NAT = (typeof window.LM_BASE === 'string' && window.LM_BASE) ? window.LM_BASE.replace(/\/$/, '') : '';
@@ -249,7 +249,28 @@ async function api(p, o = {}) {
   let r;
   try { r = await fetch(U(p), { method: o.method || 'GET', credentials: NAT ? 'omit' : 'same-origin', headers: { ...(o.body ? { 'Content-Type': 'application/json' } : {}), ...(TOK ? { Authorization: 'Bearer ' + TOK } : { 'X-LM-Platform': 'pwa' }) }, body: o.body ? JSON.stringify(o.body) : undefined }) }
   catch (e) { throw Object.assign(new Error("You're offline"), { offline: true }) }
-  if (r.status === 401) { if (NAT) showLogin('Your login expired. Please log in again.'); else location.href = '/auth/login?next=/app'; throw new Error('Log in first') }
+  if (r.status === 401) {
+    /* v26-fix6: a single 401 used to log the user out INSTANTLY (and pause the song) - that is the "app throws me out while a
+       song plays" bug. Now the token is renewed once and the request is repeated; only if the renewal is refused too is it a real logout. */
+    if (NAT && TOK && !o._retried && p !== '/api/app/token') {
+      let ok = false;
+      try {
+        if (!api._ref) api._ref = (async () => {
+          const rr = await fetch(U('/api/app/token'), { method: 'POST', credentials: 'omit', headers: { Authorization: 'Bearer ' + TOK } });
+          if (!rr.ok) throw Object.assign(new Error('refresh ' + rr.status), { rs: rr.status });
+          const jj = await rr.json();
+          if (!jj || !jj.token) throw new Error('refresh empty');
+          const oldMt = MT; TOK = jj.token; MT = jj.media_token || MT; store.set('lm-tok', TOK); store.set('lm-mt', MT); store.set('lm-tokts', String(Date.now())); swapMt(oldMt, MT);
+        })().finally(() => { api._ref = null });
+        await api._ref; ok = true;
+      } catch (e) {
+        if (e && (e.rs === 401 || e.rs === 403)) ok = false;   // the server really refused the login -> real logout below
+        else throw Object.assign(new Error(navigator.onLine ? 'Server busy, try again' : "You're offline"), { offline: !navigator.onLine });   // offline / 5xx: NEVER log out for that
+      }
+      if (ok) return api(p, { ...o, _retried: true });
+    }
+    if (NAT) showLogin('Your login expired. Please log in again.'); else location.href = '/auth/login?next=/app'; throw new Error('Log in first')
+  }
   let j = null; try { j = await r.json() } catch (e) {}
   if (r.status === 426) { showUpdate({ update_required: true, notes: j && j.detail }); throw Object.assign(new Error('Update required'), { status: 426 }) }
   if (!r.ok) throw Object.assign(new Error((j && j.detail) || 'Something went wrong (' + r.status + ')'), { status: r.status });
@@ -2151,7 +2172,7 @@ async function downloads(inHome) {
   if (inHome) { if ($('#h1')) $('#h1').outerHTML = h } else view.innerHTML = h;
 }
 
-/* ───────── playlist cover photo + background (v23.9): stored on the server, shown everywhere the playlist shows ───────── */
+/* ───────── playlist cover photo + background (v24.0): stored on the server, shown everywhere the playlist shows ───────── */
 const PA = { map: {}, blob: new Map(), kind: '', code: '' };
 const plc = c => esc(String(c || '').toUpperCase());
 async function plArtLoad() { try { const d = await api('/api/app/pl-art'); PA.map = (d && d.art) || {}; plArtApply() } catch (e) {} }
@@ -3747,14 +3768,30 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
   if (NAT && !TOK) return showLogin();
   if (NAT) { await refreshTokens(); if (!TOK) return; setInterval(refreshTokens, 4 * 3600 * 1000) }
   try {
-    const [me, cfg] = await Promise.all([api('/api/me'), api('/api/app/config')]);
+    /* v26-fix7: a cold start (radio just waking up, phone switching Wi-Fi/mobile data, busy server) made the FIRST request fail and the app showed a network error until you pulled down
+       to refresh. Now the two start requests are retried a few times with growing waits before giving up. Login errors (401) and update-required (426) are NOT retried. */
+    const lmTry = async f => {
+      for (let i = 0; ; i++) {
+        try { return await f() }
+        catch (e) {
+          const transient = e && (e.offline || e.status === 429 || e.status === 408 || e.status >= 500);
+          if (!transient || i >= 4) throw e;
+          await new Promise(r => setTimeout(r, 700 * (i + 1)));
+        }
+      }
+    };
+    const [me, cfg] = await Promise.all([lmTry(() => api('/api/me')), lmTry(() => api('/api/app/config'))]);
     S.me = me; S.cfg = cfg; S.offline = false; store.set('lm-me', JSON.stringify(me)); store.set('lm-cfg', JSON.stringify(cfg));
     try { S.prof = await api('/api/app/profile') } catch (e) { S.prof = null }   // older server without profile_api.py: app works as before
   } catch (e) {
     const me = jget('lm-me', null), cfg = jget('lm-cfg', null);
     if (e.status === 426) return;
     if (me && cfg && (e.offline || !navigator.onLine)) { S.me = me; S.cfg = cfg; S.offline = true; toast("You're offline. Showing your downloads.") }
-    else { view.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return }
+    else {
+      view.innerHTML = `<div class="empty">${esc(e.message)}<br><br><button class="btn sm" onclick="location.reload()">Retry</button></div>`;
+      addEventListener('online', () => { if (!S.me) location.reload() }, { once: true });   // v26-fix7: internet is back -> load by itself, no manual refresh needed
+      return
+    }
   }
   if (!S.prof) S.prof = jget('lm-prof', null);
   applyProfile(S.prof);
