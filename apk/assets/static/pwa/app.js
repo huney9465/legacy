@@ -51,6 +51,10 @@ const installHero = (cls) => (IS_APK || isInstalled()) ? '' : `<button class="in
   <span class="ih-go">Install</span></button>`;
 const bridge = NAT ? (window.LMNative || null) : null;
 let TOK = '', MT = '';
+/* FIX (home screen flashing before the login screen): index.html hides the header / tab bar while <html class="lm-boot">.
+   It is removed only once we know the answer: logged in (server accepted the token) or login screen. */
+const bootDone = () => { try { document.documentElement.classList.remove('lm-boot') } catch (e) {} };
+setTimeout(bootDone, 8000);   // safety net: never leave the shell hidden
 const U = p => (NAT && String(p).startsWith('/')) ? NAT + p : p;
 const $ = (s, r = document) => r.querySelector(s), au = $('#au'), view = $('#view');
 const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[c]));
@@ -184,7 +188,7 @@ async function prepArt(t) {
       let r; try { r = await fetch(u, { credentials: 'omit', mode: 'cors' }) } catch (e) { continue }
       if (!r || !r.ok) continue;
       const b = await r.blob();
-      if (!b || b.size < 200 || b.size > 1500000) continue;
+      if (!b || b.size < 200 || b.size > 450000) continue;   // keep it small: a cold service start carries it in an Intent (1 MB Binder limit)
       const d = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(String(fr.result || '')); fr.onerror = () => res(''); fr.readAsDataURL(b) });
       if (!d || d.length < 120 || !d.startsWith('data:image')) continue;
       if (artKey(t) !== k) return;        // another song took over meanwhile
@@ -1662,9 +1666,20 @@ const roleName = r => ({ owner: 'Owner', admin: 'Admin', premium: 'Premium' }[r]
 const isPrem = () => ['owner', 'admin', 'premium'].includes(S.cfg.role);
 const sw = on => `<span class="sw${on ? ' on' : ''}"></span>`;
 
+/* PREMIUM -> DISCORD: tapping "Get Premium" opens your Discord server invite (the bot adds everyone who logs in to that
+   server). Put your permanent invite link below, e.g. 'https://discord.gg/yourcode'. The server may also send it in the
+   app config as `discord_invite`, which wins over this constant. Empty = falls back to the website premium page. */
+const DISCORD_INVITE = '';
+function getPremium() {
+  const inv = String((S.cfg && S.cfg.discord_invite) || DISCORD_INVITE || '').trim();
+  const url = /^https:\/\/(discord\.gg|discord\.com\/invite|discordapp\.com\/invite)\//i.test(inv) ? inv : (NAT || location.origin) + '/premium';
+  try { closeSheet() } catch (e) {}
+  if (url === inv) toast('Opening Discord…');
+  if (bridge && bridge.open) bridge.open(url); else window.open(url, '_blank');   // the Android app hands https links to the Discord app (or the browser)
+}
 function premiumSheet(why) {
   sheet(`<h3>${ic('crown', 'gold')} Premium feature</h3><p class="sub">${esc(why)}</p><ul class="perks"><li>Create & edit your own playlists</li><li>Collaborative playlists with friends</li><li>Download songs and listen offline</li><li>Lock playlists, add covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li></ul>
-  <div class="actions"><a class="btn" href="/premium">Get Premium</a><button class="btn ghost" data-a="close-sheet">Not now</button></div>`);
+  <div class="actions"><button class="btn" data-a="get-premium">Get Premium</button><button class="btn ghost" data-a="close-sheet">Not now</button></div>`);
 }
 
 /* ───────── premium expiry → playlists go private ───────── */
@@ -1947,19 +1962,65 @@ function rpSearchPush(item) {
   filtered.unshift({ ...item, ts: Date.now() });
   store.set('lm-rp-search', JSON.stringify(filtered.slice(0, 12)));
 }
-function rpSearchGet() { return jget('lm-rp-search', []) }
+function rpSearchGet() {
+  /* FIX (history vanished from the search page): this list used to read ONLY the new, empty 'lm-rp-search' key,
+     so the real play history (lm-rp, synced from the server) never showed up there. Now the songs found via
+     search come first and the full synced play history follows - nothing is hidden any more. */
+  const own = jget('lm-rp-search', []), seen = new Set(), out = [];
+  const add = x => { if (!x || !x.title) return; const k = x.uri || x.title; if (seen.has(k)) return; seen.add(k); out.push(x) };
+  (Array.isArray(own) ? own : []).forEach(add);
+  try { rpGet().forEach(add) } catch (e) {}
+  return out;
+}
+/* the search page when nothing is typed: recently played + the downloaded songs of this phone */
+function idleHtml() {
+  const rp = rpSearchGet().slice(0, 12);
+  return `<div id="rp-list"><h2 style="margin-top:14px">${ic('clock')} Recently played</h2>` +
+    (rp.length ? rp.map(x => `<button class="row rp-row" data-a="rp-song" data-k="${esc(x.uri || x.title)}"><span class="th" style="${bgi(x.thumbnail || '/static/pwa/icon-192.png')}"></span><span class="tx"><span class="t">${esc(x.title)}</span><span class="s">${esc(x.author || '')}</span></span></button>`).join('') : '<div class="empty" style="padding:16px 0">Nothing played yet.</div>') + '</div><div id="rp-dl"></div>';
+}
+async function idleFill() {
+  try {
+    const d = (await dlMeta()).sort((a, b) => b.ts - a.ts).slice(0, 8), box = $('#rp-dl');
+    if (!box || !d.length) return;
+    L.dl = d.map(x => ({ ...x, identifier: x.id }));
+    box.innerHTML = `<h2>${ic('dl')} Downloads <small data-a="open-dl">See all</small></h2>` + L.dl.map((x, i) => songRow('dl', i, x, '')).join('');
+  } catch (e) {}
+}
+
+/* v25.15: live search suggestions. Even ONE letter shows matches at once (your artists, playlists, recent searches);
+   from 2 letters the server search runs and fills in Artists -> Playlists -> Songs, in that order. */
+const SUG = { pls: [], ts: 0, busy: null };
+function sugLoad() {
+  if (SUG.busy) return SUG.busy;
+  if (SUG.ts && Date.now() - SUG.ts < 600000) return Promise.resolve(SUG.pls);
+  SUG.busy = Promise.allSettled([api('/api/playlists'), api('/api/explore/playlists?limit=50').catch(() => api('/api/explore/playlists?limit=12'))]).then(rs => {
+    const seen = new Set(), out = [];
+    rs.forEach((r, i) => { if (r.status === 'fulfilled') arr(r.value).forEach(x => { if (x && x.code && x.name && !seen.has(x.code)) { seen.add(x.code); out.push({ ...x, own: i === 0 }) } }) });
+    SUG.pls = out; SUG.ts = Date.now(); SUG.busy = null; return out;
+  }, () => { SUG.busy = null; return SUG.pls });
+  return SUG.busy;
+}
+const sugRank = (list, f, q) => list.filter(x => String(f(x) || '').toLowerCase().includes(q))
+  .sort((a, b) => (String(f(b) || '').toLowerCase().startsWith(q) ? 1 : 0) - (String(f(a) || '').toLowerCase().startsWith(q) ? 1 : 0));
+const sugPlRows = list => list.map(x => `<button class="row" data-a="open-pl" data-code="${esc(x.code)}"><span class="th" data-plcode="${plc(x.code)}" style="${bgi(fixUrl(x.cover_image_url) || '/static/pwa/icon-512.png')}"></span><span class="tx"><span class="t">${esc(x.name)}</span><span class="s">${x.track_count || 0} songs${x.own ? ' · Your playlist' : ''}</span></span></button>`).join('');
+function quickSug(txt) {
+  const q = String(txt || '').toLowerCase().trim(); if (!q) return '';
+  let fa = []; try { fa = sugRank(artistsGet(), a => a.name, q).slice(0, 6) } catch (e) {}
+  const pl = sugRank(SUG.pls, x => x.name, q).slice(0, 5), rq = jget('lm-rq', []).filter(x => String(x).toLowerCase().includes(q)).slice(0, 4);
+  let h = `<button class="row" data-a="rq" data-q="${esc(txt)}"><span class="th" style="display:grid;place-items:center"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></span><span class="tx"><span class="t">Search “${esc(txt)}”</span></span></button>`;
+  if (fa.length) h += `<h2>Artists</h2>${artistCards(fa)}`;
+  if (pl.length) h += `<h2>Playlists</h2>${sugPlRows(pl)}`;
+  if (rq.length) h += `<h2>${ic('clock')} Recent searches</h2>` + rq.map(x => `<button class="row" data-a="rq" data-q="${esc(x)}"><span class="th" style="display:grid;place-items:center">${ic('clock')}</span><span class="tx"><span class="t">${esc(x)}</span></span></button>`).join('');
+  return h;
+}
 
 function search(prefill) {
-  // FIX: show only songs that were found via search, not all auto-played songs
-  const rp = rpSearchGet().slice(0, 12);
-  const rpHtml = rp.length
-    ? rp.map((x) => `<button class="row rp-row" data-a="rp-song" data-k="${esc(x.uri || x.title)}"><span class="th" style="${bgi(x.thumbnail || '/static/pwa/icon-192.png')}"></span><span class="tx"><span class="t">${esc(x.title)}</span><span class="s">${esc(x.author || '')}</span></span></button>`).join('')
-    : '<div class="empty" style="padding:16px 0">No recently searched songs yet.</div>';
   view.innerHTML = `<h1>Search</h1><label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="q" type="search" placeholder="Songs, artists, YouTube links…" autocomplete="off" enterkeyhint="search"></label>
   <div class="chips" id="chips">${CHIPS.map(([n]) => `<button class="chip${S.chips.has(n) ? ' on' : ''}" data-a="chip" data-n="${n}">${n}</button>`).join('')}</div>
-  <div id="res"><div id="rp-list"><h2 style="margin-top:14px">${ic('clock')} Recently searched</h2>${rpHtml}</div></div>`;
+  <div id="res">${idleHtml()}</div>`;
   const inp = $('#q'); if (prefill) inp.value = prefill; else inp.focus();
-  inp.addEventListener('input', () => { clearTimeout(st); st = setTimeout(run, 380) });
+  sugLoad().catch(() => {}); idleFill();
+  inp.addEventListener('input', () => { clearTimeout(st); st = setTimeout(run, inp.value.trim().length < 2 ? 40 : 170) });
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') { clearTimeout(st); run() } });
   if (prefill || (S.chips.size && !S.chips.has('Recently Played'))) run();
 }
@@ -1967,26 +2028,16 @@ async function run() {
   const inp = $('#q'); if (!inp) return;
   const txt = inp.value.trim(), sq = ++SQ;   // v24: every search gets a number, so a slow OLD answer can never overwrite a newer one
   // FIX: "Recently Played" chip — show search history not full play history
-  if (S.chips.has('Recently Played') && !txt) {
-    const rp = rpSearchGet().slice(0, 12);
-    const R = $('#res');
-    if (R) R.innerHTML = `<div id="rp-list"><h2 style="margin-top:14px">${ic('clock')} Recently searched</h2>` +
-      (rp.length ? rp.map((x) => `<button class="row rp-row" data-a="rp-song" data-k="${esc(x.uri || x.title)}"><span class="th" style="${bgi(x.thumbnail || '/static/pwa/icon-192.png')}"></span><span class="tx"><span class="t">${esc(x.title)}</span><span class="s">${esc(x.author || '')}</span></span></button>`).join('') : '<div class="empty">No recently searched songs yet.</div>') + '</div>';
-    return;
-  }
+  if (S.chips.has('Recently Played') && !txt) { const R = $('#res'); if (R) { R.innerHTML = idleHtml(); idleFill() } return }
   const extra = CHIPS.filter(([n]) => S.chips.has(n) && n !== 'Recently Played').map(c => c[1]).join(' ');
   const v = (txt + ' ' + extra).trim() + (!txt && extra ? ' songs' : '');
-  if (v.length < 2) {
-    // FIX: Show search history when no query, not full play history
-    const rp = rpSearchGet().slice(0, 12);
-    const R = $('#res');
-    if (R) R.innerHTML = `<div id="rp-list"><h2 style="margin-top:14px">${ic('clock')} Recently searched</h2>` +
-      (rp.length ? rp.map((x) => `<button class="row rp-row" data-a="rp-song" data-k="${esc(x.uri || x.title)}"><span class="th" style="${bgi(x.thumbnail || '/static/pwa/icon-192.png')}"></span><span class="tx"><span class="t">${esc(x.title)}</span><span class="s">${esc(x.author || '')}</span></span></button>`).join('') : '<div class="empty">No recently searched songs yet.</div>') + '</div>';
-    return;
-  }
-  const my = RT, R = $('#res'); R.innerHTML = skel(6);
+  if (txt.length === 1) { const R1 = $('#res'); if (R1) { R1.innerHTML = quickSug(txt); sugLoad().then(() => { if (sq === SQ && $('#res') && $('#q') && $('#q').value.trim() === txt) $('#res').innerHTML = quickSug(txt) }).catch(() => {}) } return }
+  if (v.length < 2) { const R = $('#res'); if (R) { R.innerHTML = idleHtml(); idleFill() } return }
+  const my = RT, R = $('#res'); R.innerHTML = (txt ? quickSug(txt) : '') + skel(txt ? 3 : 6);
+  const sugP = Promise.race([sugLoad().catch(() => SUG.pls), new Promise(r => setTimeout(() => r(SUG.pls), 1800))]);
   try {
     const d = await api('/api/music/search?query=' + encodeURIComponent(v)); if (my !== RT || sq !== SQ) return;
+    await sugP; if (my !== RT || sq !== SQ) return;
     clearTimeout(S.evS); if (v.length > 1) S.evS = setTimeout(() => ev('search', { title: v }), 2500);
     L.search = arr(d.songs).map(nt); S.ctx = v; const arts = arr(d.artists).filter(a => a && a.name).slice(0, 8);
     if (txt) { const rq = jget('lm-rq', []).filter(x => x !== txt); rq.unshift(txt); store.set('lm-rq', JSON.stringify(rq.slice(0, 8))) }
@@ -1994,7 +2045,8 @@ async function run() {
     L.search = ranked.main.concat(ranked.other);
     const mainH = ranked.main.map((x, i) => songRow('search', i, x, moreBtn('search', i))).join(''),
       othH = ranked.other.map((x, i) => songRow('search', ranked.main.length + i, x, moreBtn('search', ranked.main.length + i))).join('');
-    R.innerHTML = (arts.length ? `<div id="art-box"><h2>Artists</h2>${artistCards(arts)}</div>` : '') + '<div id="alb-box"></div>' + (arts.length ? '<h2 id="songs-h">Songs</h2>' : '') + (mainH || (othH ? '' : '<div class="empty">No songs found</div>'))
+    const plHit = txt ? sugRank(SUG.pls, x => x.name, txt.toLowerCase()).slice(0, 5) : [];
+    R.innerHTML = (arts.length ? `<div id="art-box"><h2>Artists</h2>${artistCards(arts)}</div>` : '') + (plHit.length ? `<h2>Playlists</h2>${sugPlRows(plHit)}` : '') + '<div id="alb-box"></div>' + (arts.length ? '<h2 id="songs-h">Songs</h2>' : '') + (mainH || (othH ? '' : '<div class="empty">No songs found</div>'))
       + (othH ? `<h2>${ranked.main.length ? 'Other versions' : 'Songs'} <small>covers, remixes &amp; fan uploads</small></h2>${othH}` : ''); albUi(v, arts, my, sq);
   } catch (e) { if (my === RT && sq === SQ) R.innerHTML = `<div class="empty">${esc(e.message)}</div>` }
 }
@@ -2362,7 +2414,7 @@ async function you() {
   let est = ''; try { const e = await navigator.storage.estimate(); est = ' · ' + Math.round((e.usage || 0) / 1048576) + ' MB used' } catch (e) {}
   view.innerHTML = installHero('sm') + `<div class="box" style="display:flex;gap:14px;align-items:center"><span class="av" style="width:64px;height:64px;${bgi(m.avatar)}"${canEdit ? ' data-a="edit-profile"' : ''}>${tick(role)}</span><div style="flex:1;min-width:0"><h3 class="nm">${tick(role)}${esc(m.username)}</h3><span class="sub">${S.prof && S.prof.username ? '@' + esc(S.prof.username) + ' · ' : ''}${roleName(role)} · ${prov()} login</span></div>${canEdit ? '<button class="btn sm ghost" data-a="edit-profile">Edit</button>' : ''}</div>
   <div class="box prem"><h3>${ic('crown', 'gold')} Premium</h3>${isPrem() ? '<span class="sub">You have Premium. Thank you!</span><div id="prem-exp" class="sub"></div>' : '<span class="sub">Create playlists, collaborative playlists, download songs and get the Premium tick.</span>'}
-  <ul class="perks"><li>Create & edit playlists</li><li>Collaborative playlists with friends</li><li>Download songs, listen offline</li><li>Lock playlists, covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li><li>Public playlists stay public</li></ul>${isPrem() ? '' : '<div class="actions"><a class="btn" href="/premium">Get Premium</a></div>'}</div>
+  <ul class="perks"><li>Create & edit playlists</li><li>Collaborative playlists with friends</li><li>Download songs, listen offline</li><li>Lock playlists, covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li><li>Public playlists stay public</li></ul>${isPrem() ? '' : '<div class="actions"><button class="btn" data-a="get-premium">Get Premium</button></div>'}</div>
   <div class="box"><h3>Look & feel</h3><div class="seg" id="themes">${[['auto', 'Auto'], ['dark', 'Dark'], ['light', 'White'], ['amoled', 'AMOLED']].map(([k, n]) => `<button data-a="theme" data-k="${k}" class="${th === k ? 'on' : ''}">${n}</button>`).join('')}</div>
     <div class="setrow" data-a="set-bass"><div>Bass boost<div class="sub">Deep, punchy bass. Off = natural bass of the song. Premium also gets cleaner sound</div></div>${sw(store.get('lm-bass') === '1')}</div>
     <div class="setrow" data-a="set-duck"><div>Auto volume (game mode)<div class="sub">Music drops to 35% when you switch to a game or another app, and comes back when you return. Never stops.</div></div>${sw(store.get('lm-duck2') === '1')}</div>
@@ -3297,6 +3349,7 @@ document.addEventListener('click', async e => {
   else if (a === 'queue') { const qe = $('#np-queue'); qe.hidden = !qe.hidden; if (!qe.hidden) queueList() }
   else if (a === 'jump') { if (mode() === 'phone') { S.qi = i; startPhone(false) } else ctl(`queue/${i}/play`) }
   else if (a === 'close-sheet') closeSheet();
+  else if (a === 'get-premium') getPremium();
   else if (a === 'play-mix') { const m = arr(S.sync && S.sync.mix).map(nt).sort(() => Math.random() - .5); if (m.length) { ev('mix', { extra: m.length + ' songs' }); playFrom(m, 0, true, false) } }
   else if (a === 'speed') { const r = SPEEDS[(SPEEDS.indexOf(spd()) + 1) % SPEEDS.length]; store.set('lm-speed', String(r)); applySpeed(); toast('Speed ' + r + 'x') }
   else if (a === 'rp-clear') { store.set('lm-rp', '[]'); toast('Recently played cleared'); routeNow() }
@@ -3412,6 +3465,7 @@ function lgCreatorFix() {   // "Created by" logo = the owner's own logo (logged-
   } catch (e) {}
 }
 function showLogin(msg) {
+  bootDone();
   store.set('lm-tok', ''); TOK = '';
   try { au.pause() } catch (e) {}
   $('#mini').hidden = true; $('#np').hidden = true; document.body.classList.add('lg');
@@ -3635,8 +3689,9 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
     const me = jget('lm-me', null), cfg = jget('lm-cfg', null);
     if (e.status === 426) return;
     if (me && cfg && (e.offline || !navigator.onLine)) { S.me = me; S.cfg = cfg; S.offline = true; toast("You're offline. Showing your downloads.") }
-    else { view.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return }
+    else { bootDone(); view.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return }
   }
+  bootDone();
   if (!S.prof) S.prof = jget('lm-prof', null);
   applyProfile(S.prof);
   if (S.prof && S.prof.needs_username && !S.offline) await usernameSetup();   // Google login: choose your own username first
