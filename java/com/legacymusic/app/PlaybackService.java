@@ -355,7 +355,7 @@ public final class PlaybackService extends Service {
                 startForeground(7, buildNotification);
             }
             this.fg = true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "ensureForeground failed", e);
         }
     }
@@ -386,12 +386,51 @@ public final class PlaybackService extends Service {
         Code decompiled incorrectly, please refer to instructions dump.
         To view partially-correct add '--show-bad-code' argument
     */
-    public android.graphics.Bitmap fetch(java.lang.String r11) {
-        /*
-            Method dump skipped, instructions count: 401
-            To view this dump add '--comments-level debug' option
-        */
-        throw new UnsupportedOperationException("Method not decompiled: com.legacymusic.app.PlaybackService.fetch(java.lang.String):android.graphics.Bitmap");
+    public android.graphics.Bitmap fetch(java.lang.String url) {
+        /* FIX: JADX could not decompile this method and left `throw new UnsupportedOperationException`.
+           It runs on the artPool thread for EVERY new song (cover fallback), and an uncaught exception
+           on that thread killed the whole app = "the app throws me out when I play a song".
+           Rewritten by hand; it can never throw (returns null on any problem). */
+        java.net.HttpURLConnection conn = null;
+        java.io.InputStream in = null;
+        try {
+            if (url == null || url.length() == 0 || url.startsWith("data:")) return null;
+            if (url.startsWith("//")) url = "https:" + url;
+            else if (url.startsWith("/")) url = SERVER + url;
+            if (!url.startsWith("http")) return null;
+            conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(10000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "LegacyMusicApp");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            in = conn.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n, total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 3000000) return null;      // sanity cap (3 MB)
+                bos.write(buf, 0, n);
+            }
+            byte[] data = bos.toByteArray();
+            if (data.length < 200) return null;
+            BitmapFactory.Options o1 = new BitmapFactory.Options();
+            o1.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, data.length, o1);
+            int sample = 1;
+            while (Math.max(o1.outWidth, o1.outHeight) / sample > 1024) sample *= 2;
+            BitmapFactory.Options o2 = new BitmapFactory.Options();
+            o2.inSampleSize = sample;
+            return BitmapFactory.decodeByteArray(data, 0, data.length, o2);
+        } catch (Throwable t) {
+            Log.w(TAG, "cover fetch failed", t);
+            return null;
+        } finally {
+            try { if (in != null) in.close(); } catch (Throwable ignored) { }
+            try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) { }
+        }
     }
 
     public static boolean isPlaying() {
@@ -409,17 +448,21 @@ public final class PlaybackService extends Service {
         this.artPool.execute(new Runnable() { // from class: com.legacymusic.app.PlaybackService.4
             @Override // java.lang.Runnable
             public void run() {
-                Bitmap square;
-                Bitmap fetch = PlaybackService.this.fetch(str);
-                if (fetch != null && str.equals(PlaybackService.this.artUrl) && str2.equals(PlaybackService.this.artKey) && (square = PlaybackService.square(fetch, 512)) != null) {
-                    PlaybackService.this.artBmp = square;
-                    PlaybackService.this.main.post(new Runnable() { // from class: com.legacymusic.app.PlaybackService.4.1
-                        @Override // java.lang.Runnable
-                        public void run() {
-                            PlaybackService.this.publishSession();
-                            PlaybackService.this.publishNotification();
-                        }
-                    });
+                try {
+                    Bitmap square;
+                    Bitmap fetch = PlaybackService.this.fetch(str);
+                    if (fetch != null && str.equals(PlaybackService.this.artUrl) && str2.equals(PlaybackService.this.artKey) && (square = PlaybackService.square(fetch, 512)) != null) {
+                        PlaybackService.this.artBmp = square;
+                        PlaybackService.this.main.post(new Runnable() { // from class: com.legacymusic.app.PlaybackService.4.1
+                            @Override // java.lang.Runnable
+                            public void run() {
+                                PlaybackService.this.publishSession();
+                                PlaybackService.this.publishNotification();
+                            }
+                        });
+                    }
+                } catch (Throwable th) {
+                    Log.w(TAG, "loadArt failed", th);   // never let a cover problem kill the app
                 }
             }
         });
@@ -747,8 +790,9 @@ public final class PlaybackService extends Service {
             });
         } else if (str.length() != 0) {
             try {
-                ContextCompat.startForegroundService(context, new Intent(context, (Class<?>) PlaybackService.class).putExtra("t", str).putExtra("a", str2).putExtra("p", z).putExtra("j", str3));
-            } catch (Exception e) {
+                String small = extra.length() > 200000 ? "" : extra;   // a huge base64 cover must not travel in an Intent
+                ContextCompat.startForegroundService(context, new Intent(context, (Class<?>) PlaybackService.class).putExtra("t", str).putExtra("a", str2).putExtra("p", z).putExtra("j", small));
+            } catch (Throwable e) {
                 Log.w(TAG, "startForegroundService failed", e);
             }
         }
@@ -811,6 +855,10 @@ public final class PlaybackService extends Service {
             stopSelf();
             return 2;
         }
+        /* FIX: startForegroundService() obliges us to call startForeground() within ~5 s, otherwise Android kills
+           the WHOLE app with "did not then call Service.startForeground()". Do it first, before anything that can
+           return early or throw (ensureForeground never throws). */
+        try { ensureForeground(); } catch (Throwable ignored) { }
         String stringExtra = intent.getStringExtra("t");
         String stringExtra2 = intent.getStringExtra("a");
         boolean booleanExtra = intent.getBooleanExtra("p", false);
@@ -831,16 +879,16 @@ public final class PlaybackService extends Service {
             stringExtra = this.title;
             stringExtra2 = this.artist;
         }
-        applyState(stringExtra, stringExtra2, booleanExtra, stringExtra3);
-        Notification buildNotification = buildNotification();
         try {
+            applyState(stringExtra, stringExtra2, booleanExtra, stringExtra3);
+            Notification buildNotification = buildNotification();
             if (Build.VERSION.SDK_INT >= 29) {
                 ServiceCompat.startForeground(this, 7, buildNotification, 2);
             } else {
                 startForeground(7, buildNotification);
             }
             this.fg = true;
-        } catch (Exception e2) {
+        } catch (Throwable e2) {
             Log.w(TAG, "startForeground failed", e2);
         }
         setWake(booleanExtra);
