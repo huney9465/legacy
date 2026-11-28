@@ -1,4 +1,5 @@
-/* v25.13: leaving the app releases the cover pictures from memory; old saved song pieces deleted.
+/* v25.14-fix: bug-report fixes - download token+retries+size check, interruption vs user pause, streamUrlBr defined, weak-net buffer, restart keeps playing, automatic Data saver.
+   v25.13: leaving the app releases the cover pictures from memory; old saved song pieces deleted.
    v25.12: the playing song STREAMS (no whole-song copy in RAM, no big download): much less RAM and internet while a game runs.
    v25.11: next song = only one tiny 16 KB request at 5.5 s left (server warm-up), nothing else.
    v25.10: chunk loader removed completely: nothing is loaded in advance, the next song loads when it starts.
@@ -32,7 +33,7 @@
    NOTE: bump CV below together with APP_VERSION in pwa.py on every release. */
 (() => {
 'use strict';
-const CV = '24.0';
+const CV = '23.9';
 /* APK mode: the Android app bundles these files and talks to the server over HTTPS with a token (window.LM_BASE is set by its index.html).
    On the website / installed PWA LM_BASE is empty and everything works exactly as before (cookie login, same origin). */
 const NAT = (typeof window.LM_BASE === 'string' && window.LM_BASE) ? window.LM_BASE.replace(/\/$/, '') : '';
@@ -118,35 +119,23 @@ const tick = r => TICKS[r] ? `<img class="tick" src="/static/badges/${TICKS[r]}"
 const bgi = u => { const s = (u == null || u === 'null' || u === 'undefined' || u === '') ? '' : String(u); return s ? `background-image:url('${esc(encodeURI(s).replace(/'/g, '%27').replace(/[()]/g, c => c === '(' ? '%28' : '%29'))}')` : '' };
 const ytThumb = (id, q) => `https://i.ytimg.com/vi/${id}/${q}.jpg`;
 const art = t => t.thumbnail || (ytId(t) ? ytThumb(ytId(t), 'mqdefault') : '/static/pwa/icon-192.png');
-/* v26 AUTO DATA SAVER (no manual switch any more).
-   It turns ON by itself when the internet is weak / gone / metered and OFF again the moment the
-   connection is healthy. It is driven by: navigator.onLine, connection.saveData, effectiveType,
-   downlink, rtt and our OWN measured speed (NETBPS). Nothing is stored: it always follows the
-   real connection, so it can never be left ON (or OFF) by mistake.
-   ON  -> lowest audio quality, small covers, smaller read pieces, longer buffer lead.
-   OFF -> best quality the phone / connection can take. */
-const DS = { on: false, why: 'starting', ts: 0 };
-function netQuality() {
-  const c = navigator.connection || {};
-  const et = String(c.effectiveType || '');
-  const dl = +c.downlink || 0;      // Mbps (Chrome caps at 10)
-  const rtt = +c.rtt || 0;
-  const bps = (typeof NETBPS === 'number' ? NETBPS : 0);   // bytes/s measured by us
-  const weak = !navigator.onLine || !!c.saveData || /slow-2g|(^|-)2g$/.test(et)
-    || (dl > 0 && dl < 1.2) || (rtt > 450) || (bps > 0 && bps < 95000);
-  return { weak, et, dl, rtt, bps, online: navigator.onLine };
+/* v25 Data saver (default ON): lowest audio quality asked from the server, small covers only (a maxres cover is 100-300 KB, 3 of them per song = as much as the sound) */
+let DS_STATE = false, DS_TS = 0;
+try { localStorage.removeItem('lm-ds') } catch (e) {}   // the old manual switch is gone
+/* automatic: looks at saveData / 2G / 3G / low measured speed / high rtt and switches itself ON/OFF (at most one flip per 20 s) */
+function dsCalc() {
+  try {
+    const c = navigator.connection || {}, et = String(c.effectiveType || '');
+    if (c.saveData) return true;
+    if (/slow-2g|(^|-)2g$/.test(et)) return true;
+    if (/(^|-)3g$/.test(et)) return true;
+    if (c.rtt > 900) return true;
+    if (c.downlink > 0 && c.downlink < 0.8) return true;
+    if (typeof AQ_MBPS === 'number' && AQ_MBPS > 0 && AQ_MBPS < 1) return true;
+    return false;
+  } catch (e) { return false }
 }
-function dsAuto() {
-  const q = netQuality(), was = DS.on;
-  DS.on = q.weak;
-  DS.why = !q.online ? 'offline' : q.weak ? 'weak internet' : 'good internet';
-  if (was !== DS.on) {
-    DS.ts = Date.now(); AQ_TIER = -1; AQ_PEND = 0;
-    try { carKey = ''; carSet() } catch (e) {}
-  }
-  return DS.on;
-}
-const dsOn = () => DS.on;
+const dsOn = () => { const n = Date.now(); if (n - DS_TS > 20000) { DS_TS = n; DS_STATE = dsCalc() } return DS_STATE };
 /* v23.8-fix3 (cover did not fill the box / "long" photo): `hqdefault.jpg` is 480x360 and YouTube
    letter-boxes 16:9 videos inside it with BLACK BARS - those bars were exactly what showed in the
    card. `mqdefault.jpg` is a true 16:9 frame with no bars, and `hq720/maxresdefault` are 1280x720
@@ -175,10 +164,6 @@ const artKey = t => t ? ((t.uri || '') + '|' + (ytId(t) || '') + '|' + (t.thumbn
 const artCands = t => {
   const id = ytId(t);
   if (!id) return [fixUrl(art(t))].filter(Boolean);
-  /* v26: with the automatic Data saver ON (weak / metered net) only the small 16:9 frame is
-     fetched. Before, three big covers (up to 300 KB each) were pulled while the song was already
-     struggling for bandwidth - that was both data waste and a real cause of the stutter. */
-  if (dsOn()) return [fixUrl(ytThumb(id, 'mqdefault'))].filter(Boolean);
   const l = [fixUrl(ytThumb(id, 'maxresdefault')), fixUrl(ytThumb(id, 'hq720')), fixUrl(ytThumb(id, 'mqdefault'))];
   return l.filter(Boolean);
 };
@@ -230,47 +215,12 @@ function netBar(online) {
 if (!navigator.onLine) netBar(false);   // app opened without internet
 document.addEventListener('visibilitychange', () => { if (document.hidden) return; if (!navigator.onLine) netBar(false); else if (NETBAR.off) netBar(true) });   // internet changed while the app was in the background
 const isNet = e => e instanceof TypeError || !navigator.onLine;
-/* v26: the automatic Data saver follows the connection all the time - instantly on online/offline,
-   and every 15 s (a weak link can get better or worse without any event firing). */
-addEventListener('online', () => {
-  try { dsAuto() } catch (e) {} netBar(true);
-  /* v26: the internet came back -> a song that was stopped by the outage continues by itself. */
-  try {
-    if (WANT_PLAY && !userPaused && S.cur && au.paused) {
-      if (!au.getAttribute('src') || au.error) startPhone(false);
-      else { interrupted = true; clearTimeout(resumeT); resumeAfterInterruption() }
-    }
-  } catch (e) {}
-});
-addEventListener('offline', () => { try { dsAuto() } catch (e) {} netBar(false) });
-setInterval(() => { try { dsAuto() } catch (e) {} }, 15000);
 
 async function api(p, o = {}) {
   let r;
   try { r = await fetch(U(p), { method: o.method || 'GET', credentials: NAT ? 'omit' : 'same-origin', headers: { ...(o.body ? { 'Content-Type': 'application/json' } : {}), ...(TOK ? { Authorization: 'Bearer ' + TOK } : { 'X-LM-Platform': 'pwa' }) }, body: o.body ? JSON.stringify(o.body) : undefined }) }
   catch (e) { throw Object.assign(new Error("You're offline"), { offline: true }) }
-  if (r.status === 401) {
-    /* v26-fix6: a single 401 used to log the user out INSTANTLY (and pause the song) - that is the "app throws me out while a
-       song plays" bug. Now the token is renewed once and the request is repeated; only if the renewal is refused too is it a real logout. */
-    if (NAT && TOK && !o._retried && p !== '/api/app/token') {
-      let ok = false;
-      try {
-        if (!api._ref) api._ref = (async () => {
-          const rr = await fetch(U('/api/app/token'), { method: 'POST', credentials: 'omit', headers: { Authorization: 'Bearer ' + TOK } });
-          if (!rr.ok) throw Object.assign(new Error('refresh ' + rr.status), { rs: rr.status });
-          const jj = await rr.json();
-          if (!jj || !jj.token) throw new Error('refresh empty');
-          const oldMt = MT; TOK = jj.token; MT = jj.media_token || MT; store.set('lm-tok', TOK); store.set('lm-mt', MT); store.set('lm-tokts', String(Date.now())); swapMt(oldMt, MT);
-        })().finally(() => { api._ref = null });
-        await api._ref; ok = true;
-      } catch (e) {
-        if (e && (e.rs === 401 || e.rs === 403)) ok = false;   // the server really refused the login -> real logout below
-        else throw Object.assign(new Error(navigator.onLine ? 'Server busy, try again' : "You're offline"), { offline: !navigator.onLine });   // offline / 5xx: NEVER log out for that
-      }
-      if (ok) return api(p, { ...o, _retried: true });
-    }
-    if (NAT) showLogin('Your login expired. Please log in again.'); else location.href = '/auth/login?next=/app'; throw new Error('Log in first')
-  }
+  if (r.status === 401) { if (NAT) showLogin('Your login expired. Please log in again.'); else location.href = '/auth/login?next=/app'; throw new Error('Log in first') }
   let j = null; try { j = await r.json() } catch (e) {}
   if (r.status === 426) { showUpdate({ update_required: true, notes: j && j.detail }); throw Object.assign(new Error('Update required'), { status: 426 }) }
   if (!r.ok) throw Object.assign(new Error((j && j.detail) || 'Something went wrong (' + r.status + ')'), { status: r.status });
@@ -347,7 +297,7 @@ async function dlPlaylist(code, name, cover, tracks) {
   const P_ = DLPL[k] = { paused: false, cancelled: false, total: todo.length, done: 0, name: name || '' };
   let idx = 0, bad = 0, skipped = 0, stop = false; toast(`Downloading 0/${P_.total}…`); dlPlUi(k);
   const DL_CONC = 4, DL_BG_CONC = 2, warmed = new Set();
-  const warmFrom = i => { for (let k = i; k < Math.min(todo.length, i + DL_CONC * 2); k++) { const id = ytId(todo[k]); if (!id || warmed.has(id)) continue; warmed.add(id); ff(withMt(`/api/app/warm?v=${id}&av=${CV}`)).catch(() => {}) } };   // v26 FIX: mt token - the server starts preparing the next songs while the current ones download
+  const warmFrom = i => { for (let k = i; k < Math.min(todo.length, i + DL_CONC * 2); k++) { const id = ytId(todo[k]); if (!id || warmed.has(id)) continue; warmed.add(id); ff(`/api/app/warm?v=${id}&av=${CV}`).catch(() => {}) } };   // the server starts preparing the next songs while the current ones download
   const worker = async (wid) => {
     for (;;) {
       await idleForPlay();
@@ -378,43 +328,29 @@ async function dlSong(t, quiet, pl) {
   const J = DLJ[id] = { ctl: null, paused: false, cancelled: false, pl: pl || '' };
   const b = (S.cur && ytId(S.cur) === id) ? $('#np-dl') : null; b && b.classList.add('busy'); if (!quiet) toast('Downloading…'); dlProg(id, 0);
   try {
-    let blob = null, lastErr = null;
-    /* v26 FIX - why downloads failed:
-       1. the URL had NO media token (`mt`) -> the server answered 403 and the app showed the
-          "Premium feature" sheet even for a Premium user. Every stream URL now goes through
-          withMt(), exactly like playback.
-       2. only 2 tries and a 25 s "no data" watchdog -> on a weak / KB-level link a big song was
-          aborted half way and then given up. Now 4 tries, a 60 s idle watchdog, and 401 / 403 /
-          429 are handled separately (token refresh, premium, server busy).
-       3. an empty / tiny body was still saved as a "download" (a broken song that then played
-          nothing). A download is only accepted when it really contains audio. */
+    let blob = null;
     for (let at = 0; at < 4 && !blob; at++) {
       await idleForPlay();   // v24.4: a song that is starting to play always goes first
       while (dlPaused(id) && !J.cancelled) await dlSleep(300);
       if (J.cancelled) return null;
-      if (at) { dlProg(id, 0); await dlSleep(at === 1 ? 1200 : at === 2 ? 3000 : 6000) }
       const ctl = J.ctl = new AbortController(); let wd = 0;
       const fire = () => { if (J.cancelled || !dlPaused(id)) ctl.abort(); else wd = setTimeout(fire, 3000) };
-      wd = setTimeout(fire, 120000);
+      wd = setTimeout(fire, 90000);
       try {
+        /* v25.14-fix (BUG 1): the media token (mt) was missing -> the server answered 403 and the code showed the Premium sheet */
         const r = await ff(withMt(`/api/app/stream?v=${id}&dl=1&av=${CV}`), { signal: ctl.signal });
         if (r.status === 426) { showUpdate({ update_required: true }); return false }
-        if (r.status === 401) { try { await refreshTokens() } catch (e) {} throw new Error('Login expired, retrying') }
-        if (r.status === 403) {
-          if (!isPrem()) { premiumSheet('Downloading songs to listen offline is a Premium feature.'); return false }
-          try { await refreshTokens() } catch (e) {}
-          lastErr = new Error('The server refused the download (403). Please try again.');
-          continue;
-        }
-        if (r.status === 429) { lastErr = new Error('Server busy, retrying'); continue }
-        if (!r.ok) throw new Error("Couldn't download this song (" + r.status + ")");
+        if (r.status === 401 || r.status === 403) { const er = new Error('Session problem - please try again in a moment'); er.auth = 1; throw er }   // premium was already checked above, so this is a token problem, not "not premium"
+        if (r.status === 429) { await new Promise(r => setTimeout(r, 4000 * (at + 1))); throw new Error('Server is busy, retrying…') }
+        if (!r.ok) throw new Error("Couldn't download this song");
         blob = await dlRead(r, id, () => { clearTimeout(wd); wd = setTimeout(fire, 60000) });   // no data for 60 s -> stop and try again
-        if (blob && blob.size < 20000) { blob = null; lastErr = new Error('The download came back empty') }   // never save a broken song
-      } catch (e) { blob = null; lastErr = e; if (J.cancelled) return null; if (at === 3) throw e }
+        /* a tiny answer (error page / JSON) is not a song: never save it as "downloaded" */
+        let bty = ''; try { bty = String(blob.type || '') } catch (e) {}
+        if (!blob || blob.size < 20000 || /text\/html|json/i.test(bty)) { blob = null; throw new Error("Couldn't download this song") }
+      } catch (e) { blob = null; if (J.cancelled) return null; if (at === 3) throw e; dlProg(id, 0); await new Promise(r => setTimeout(r, 1500 * (at + 1))) }
       finally { clearTimeout(wd) }
     }
     if (J.cancelled) return null;
-    if (!blob) throw lastErr || new Error('Download failed');
     await idbTx('songs', 'readwrite', s => s.put({ id, blob }));
     await idbTx('meta', 'readwrite', s => s.put({ id, title: t.title, author: t.author, thumbnail: art(t), duration: t.duration, size: blob.size, ts: Date.now(), uri: t.uri || `https://www.youtube.com/watch?v=${id}` }));
     if (!pl && !quiet) soloAdd(id); delete DLP[id]; S.dl[id] = 1; dlSlot(id); ev('download', { ref: t.uri || id, title: t.title, author: t.author }); if (!quiet) toast('Downloaded · plays offline'); buzz(); try { navigator.storage && navigator.storage.persist && navigator.storage.persist() } catch (e) {}
@@ -525,17 +461,13 @@ const artistCards = list => `<div class="cards">${list.map(a => `<button class="
 
 /* ───────── playback ───────── */
 const q = t => t.uri || `${t.title} ${t.author}`.trim(), fb = t => `${t.title} ${t.author}`.trim();
-const streamUrl = t => withMt(U((ytId(t) ? `/api/app/stream?v=${ytId(t)}` : `/api/app/stream?q=${encodeURIComponent(fb(t).slice(0, 150))}`) + '&av=' + CV + '&hq=' + (isPrem() && !dsOn() ? 1 : 0) + (dsOn() ? '&ds=1' : '')));
-/* v26 FIX (real code error): streamUrlBr() was CALLED by aqProbe() and streamUrlQ() but was never
-   defined anywhere -> every call threw "ReferenceError: streamUrlBr is not defined". aqProbe() is
-   wrapped in try/catch, so the error was silent: the internet speed was NEVER measured and the audio
-   quality never adapted (the "adaptive quality" feature was dead code). Defined here, next to
-   streamUrl(), so both the probe and the player ask the server with the same quality switches. */
-const streamUrlBr = (t, tier) => {
-  const k = Math.max(0, Math.min(4, (tier | 0) || 0)), q = AQ_T[k] || AQ_T[0];
-  const base = ytId(t) ? `/api/app/stream?v=${ytId(t)}` : `/api/app/stream?q=${encodeURIComponent(fb(t).slice(0, 150))}`;
-  return withMt(U(base + '&av=' + CV + '&hq=' + q.hq + (q.ds ? '&ds=1' : '') + (AQ_BR ? '&br=' + q.br : '')));
-};
+/* v25.14-fix (BUG 3): streamUrlBr() was called but never defined -> ReferenceError swallowed by try/catch -> quality adaptation never worked */
+function streamUrlBr(t, tier) {
+  const T = AQ_T[Math.max(0, Math.min(AQ_T.length - 1, tier | 0))], id = ytId(t);
+  const base = id ? `/api/app/stream?v=${id}` : `/api/app/stream?q=${encodeURIComponent(fb(t).slice(0, 150))}`;
+  return withMt(U(base + '&av=' + CV + '&hq=' + (T.hq && isPrem() ? 1 : 0) + (T.ds ? '&ds=1' : '') + (AQ_BR ? '&br=' + T.br : '')));
+}
+const streamUrl = t => streamUrlBr(t, aqTier());
 let PT = 0, blobUrl = '', warmed = '';
 /* v24: the 3 songs after the current one are prepared on the server one by one (the server finds + keeps their stream), so the next song starts at once.
    The window slides: every time a new song starts, the song that is now 3rd ahead gets prepared. */
@@ -550,7 +482,7 @@ async function warmAhead() {
       const n = S.queue[S.qi + k], id = n && ytId(n);
       if (!id || S.dl[id] || WARM.done.has(id)) continue;
       WARM.done.add(id); if (WARM.done.size > 300) WARM.done.delete(WARM.done.values().next().value);
-      try { await Promise.race([ff(withMt(`/api/app/warm?v=${id}&av=${CV}`)), new Promise(r => setTimeout(r, 6000))]) } catch (e) { WARM.done.delete(id) }   // v26 FIX: mt token
+      try { await Promise.race([ff(`/api/app/warm?v=${id}&av=${CV}`), new Promise(r => setTimeout(r, 6000))]) } catch (e) { WARM.done.delete(id) }
     }
   } finally { WARM.busy = false }
 }
@@ -563,7 +495,7 @@ document.addEventListener('pointerdown', e => {
     const el = e.target.closest && e.target.closest('[data-a="play"]'); if (!el) return;
     const it = (L[el.dataset.l] || [])[+el.dataset.i]; const id = it && ytId(nt(it));
     if (!id || S.dl[id] || WARM.done.has(id)) return;
-    WARM.done.add(id); ff(withMt(`/api/app/warm?v=${id}&av=${CV}`)).catch(() => WARM.done.delete(id));   // v26 FIX: mt token
+    WARM.done.add(id); ff(`/api/app/warm?v=${id}&av=${CV}`).catch(() => WARM.done.delete(id));
   } catch (err) {}
 }, true);
 /* v23.4: next-song preload. Only when the CURRENT song is fully loaded, the NEXT song (just one) is downloaded once into memory.
@@ -575,15 +507,7 @@ let HOLD_T = 0, PRE_EARLY = 0;   // v25.5: HOLD_T = a next / previous was presse
 const holdUi = () => !!HOLD_T && Date.now() - HOLD_T < 2500;
 function holdStart() { HOLD_T = Date.now(); setTimeout(() => { if (HOLD_T && Date.now() - HOLD_T >= 2500) { HOLD_T = 0; try { ui() } catch (e) {} } }, 2600) }
 const PRE_AT = 4;   // (v25.8: only used as the last-moment limit; the next song now starts earlier and slowly: preAt())
-/* v26: the next song is prepared EARLY on a weak connection. 5.5 s is enough on Wi-Fi / 4G, but on
-   a KB-level link 5.5 s can never fetch even the head of the next song -> the music stopped at the
-   song change. 25 s on a weak net, 10 s on a medium one, 5.5 s on a good one. */
-const preAt = () => {
-  const c = navigator.connection || {}, et = String(c.effectiveType || '');
-  if (dsOn() || /slow-2g|(^|-)2g$/.test(et)) return 25;
-  if (/(^|-)3g$/.test(et) || (NETBPS > 0 && NETBPS < 160000)) return 12;
-  return 5.5;
-};
+const preAt = () => { try { return adp().slow ? 14 : 5.5 } catch (e) { return 5.5 } };   // v25.9: starts only ~10 s before the end (25 s on a slow net), ONE slow request   // seconds before the end when the next song starts coming in (one request, read slowly)   // v25.4: the NEXT song starts downloading when this many seconds of the current song are left
 function preSchedule() {
    // v25.4: called from timeupdate; fires preloadNext() at ~PRE_AT s left even if the background wakes us only every few seconds
   if (PRE.sched || PRE.busy || !(au.duration > 0) || !isFinite(au.duration)) return;
@@ -634,10 +558,7 @@ function netFree() {
     if (!(au.duration > 0)) return false;
     const b = au.buffered;
     if (!b || !b.length) return false;
-    /* v26: on a weak / KB-level connection a 25 s buffer is never reached, so the next song was
-       NEVER prepared -> a gap at every track change. On a weak net 6 s of buffer is already good
-       (the next song only needs to start, not to be complete). */
-    const need = dsOn() ? 6 : 25;
+    let need = 25; try { if (adp().slow || aqSpeed() < 1) need = 6 } catch (e) {}   // v25.14-fix (BUG 4): a weak net never reaches 25 s of buffer - 6 s is enough there
     return (b.end(b.length - 1) - au.currentTime) > need;
   } catch (e) { return false }
 }
@@ -679,6 +600,7 @@ let AQ_MBPS = +store.get('lm-mbps') || 0, AQ_TS = +store.get('lm-mbps-ts') || 0,
 const aqManual = () => { const v = store.get('lm-aq'); if (v == null || v === 'auto' || v === '') return -1; const n = +v; return n >= 0 && n <= 4 ? n : -1 };
 /* the phone's RAM decides the ceiling: 1 GB -> 128 kbps, 2 GB -> 192, 3 GB -> 256, 4 GB+ -> 320 */
 const aqRamCap = () => { const m = +navigator.deviceMemory || 4; return m <= 1 ? 1 : m <= 2 ? 2 : m <= 3 ? 3 : 4 };
+const PROBE_SZ = () => { try { return (adp().slow || aqSpeed() < 1) ? 65536 : 262144 } catch (e) { return 262144 } };   // small 64 KB probe on a weak net
 function aqSpeed() {
   const c = navigator.connection || {};
   let v = AQ_MBPS;
@@ -705,13 +627,11 @@ const aqLabel = () => {
 };
 /* a measurement only moves the tier for the NEXT song - never in the middle of the one playing */
 function aqNote(bytes, ms) {
-  if (!(bytes > 32768) || !(ms > 60)) return;   // v26: a 64 KB Data-saver probe must still count
+  if (!(bytes >= 32768) || !(ms > 60)) return;
   const mbps = bytes * 8 / ms / 1000;
   AQ_MBPS = AQ_MBPS ? AQ_MBPS * .55 + mbps * .45 : mbps;
-  try { NETBPS = AQ_MBPS * 125000 } catch (e) {}   // v26: the probe result also feeds the automatic Data saver
   AQ_TS = Date.now();
   try { store.set('lm-mbps', AQ_MBPS.toFixed(2)); store.set('lm-mbps-ts', String(AQ_TS)) } catch (e) {}
-  try { dsAuto() } catch (e) {}   // v26: a fresh measurement can flip the automatic Data saver at once
   /* v23.8-fix6: the tier changes only after 2 measurements in a row agree (a downward jump to Low / Data saver is
      accepted at once), and it NEVER drops the preload any more - the next song that is already coming in must
      stay, whatever the tier does. */
@@ -731,24 +651,16 @@ async function aqProbe(force) {
     const c = navigator.connection || {}; if (c.saveData) return;
     /* v23.8-fix5: only while nothing plays, or when the playing song is ALREADY completely
        buffered - so the probe can never take a stream slot / bandwidth away from the music. */
-    /* v26: on a weak net the song is never "fully loaded", so the probe never ran and the Data
-       saver could not see that the connection had become bad. Now a small probe is allowed while
-       a song plays, but only when there is at least 3 s of buffer and at most every 5 min, and it
-       reads 64 KB instead of 256 KB when the Data saver is on. */
-    if (S.playing && !fullyLoaded()) {
-      if (bufAhead() < 3) return;
-      if (Date.now() - AQ_TS < 5 * 60000) return;
-    }
+    if (S.playing && !fullyLoaded()) return;
     if (starting()) return;
     const t = S.cur || S.queue[S.qi] || S.queue[0]; if (!t) return;
     AQ_BUSY = 1;
-    const probeN = dsOn() ? 65536 : 262144;
     const u = streamUrlBr(t, 1), ctl = new AbortController(), t0 = performance.now();
-    const r = await fetch(u, { headers: { Range: 'bytes=0-' + (probeN - 1) }, credentials: NAT ? 'omit' : 'same-origin', signal: ctl.signal });
+    const r = await fetch(u, { headers: { Range: 'bytes=0-' + (PROBE_SZ() - 1) }, credentials: NAT ? 'omit' : 'same-origin', signal: ctl.signal });
     let got = 0;
     if (r.status === 200 || r.status === 206) {
       const rd = r.body && r.body.getReader ? r.body.getReader() : null;
-      if (rd) { while (got < probeN) { const x = await rd.read(); if (x.done) break; got += x.value.length } try { rd.cancel() } catch (e) {} }
+      if (rd) { while (got < PROBE_SZ()) { const x = await rd.read(); if (x.done) break; got += x.value.length } try { rd.cancel() } catch (e) {} }
       else { const b = await r.blob(); got = b.size }
     }
     try { ctl.abort() } catch (e) {}
@@ -756,11 +668,11 @@ async function aqProbe(force) {
   } catch (e) {} finally { AQ_BUSY = 0 }
 }
 let NETBPS = 0;
-const netNote = (bytes, ms) => { if (bytes < 8000 || ms < 15) return; const v = bytes / ms * 1000; NETBPS = NETBPS ? NETBPS * .6 + v * .4 : v; aqNote(bytes, ms); try { dsAuto() } catch (e) {} };
+const netNote = (bytes, ms) => { if (bytes < 8000 || ms < 15) return; const v = bytes / ms * 1000; NETBPS = NETBPS ? NETBPS * .6 + v * .4 : v; aqNote(bytes, ms) };
 function adp() {
   const c = navigator.connection || {}, mem = +navigator.deviceMemory || 4;
   const bw = NETBPS || (c.downlink > 0 ? c.downlink * 125000 : 0) || 400000;
-  const slow = dsOn() || bw < 190000 || !!c.saveData || /^(slow-2g|2g)$/.test(c.effectiveType || '');
+  const slow = bw < 190000 || !!c.saveData || /^(slow-2g|2g)$/.test(c.effectiveType || '');
   let ch = bw * .06, low = mem <= 1;
   ch *= mem <= 1 ? .5 : mem <= 2 ? .75 : mem >= 6 ? 1.5 : 1;
   try { const pm = performance.memory; if (pm && pm.jsHeapSizeLimit && pm.usedJSHeapSize / pm.jsHeapSizeLimit > .72) { ch *= .5; low = true } } catch (e) {}
@@ -809,10 +721,14 @@ const WN = { key: '' };
 async function preloadNext() {
   try {
     if (mode() !== 'phone' || !S.cur || !navigator.onLine) return;   // BUG 2B: no document.hidden here
-    /* v26 FIX: the old code returned at once on saveData / 2G / 3G, so on the weak connection the
-       next song was NEVER prepared and every track change was a gap ("gaane band ho jaate hain").
-       Now the next song is always prepared; on a weak net only its HEAD is read (preload=metadata,
-       a few KB) instead of the whole file, so it cannot steal the bandwidth of the song playing. */
+    const c = navigator.connection;
+    if (c && c.saveData) return;
+    /* v23.8-fix3 (background stutter): on a slow / metered network the next song was pulled in at
+       the same time as the song that is playing - the two downloads fought for the bandwidth and
+       the music broke up ("kat-kat"). On 2G/3G the preload is skipped completely; the song still
+       starts normally, just without the head start. */
+    if (c && /(^|-)2g$|(^|-)3g$/.test(String(c.effectiveType || ''))) return;
+    /* v23.8-fix4: and never next to a song that is still filling its own buffer (see netFree()). */
     if (!netFree()) return;
     if (!pre) return;
     const n = S.queue[S.qi + 1]; if (!n) return;
@@ -820,11 +736,10 @@ async function preloadNext() {
     const rem = (au.duration > 0 && isFinite(au.duration)) ? au.duration - au.currentTime : 9999;
     if (rem > preAt() + 2 || !(au.currentTime >= 4)) return;
     const id = ytId(n);
-    if (id) { try { await ff(withMt(`/api/app/warm?v=${id}&av=${CV}`)) } catch (e) {} }   // v26 FIX: media token was missing -> 403, the server never prepared the song
+    if (id) { try { await ff(`/api/app/warm?v=${id}&av=${CV}`) } catch (e) {} }
     const url = streamUrl(n);
     PRE.key = key; PRE.url = url;
-    const light = dsOn();
-    try { pre.preload = light ? 'metadata' : 'auto'; pre.src = url; pre.load() } catch (e) {}
+    try { pre.src = url; pre.load() } catch (e) {}
   } catch (e) {}
 }
 /* v23.8-fix (BUG 6): preloadNextOld() was dead code - nothing called it, and it depended on
@@ -960,11 +875,8 @@ function swapIn(b) {
 /* v24.3: remember the song that was playing. After the app is closed and opened again it is shown (paused, at the same second) - it never starts by itself */
 const SAVE_K = 'lm-last'; let lastSave = 0;
 function saveLast(force) {
-  /* v26 lag fix: this writes the queue JSON to localStorage. Every 3 s was a real disk write on the
-     main thread while a game was running. 10 s in front / 2 min in the background is plenty (the
-     position is also saved on pagehide / when the app goes to the background). */
   if (!S.cur || mode() !== 'phone') return; const n = Date.now(); if (!force && n - lastSave < (document.hidden ? 120000 : 10000)) return; lastSave = n;
-  try { const pos = au.readyState > 0 ? Math.floor(au.currentTime || 0) : (S.rp || 0); store.set(SAVE_K, JSON.stringify({ cur: S.cur, q: S.queue.slice(Math.max(0, S.qi), S.qi + 40), pos, pl: (WANT_PLAY && !userPaused) ? 1 : 0, hb: HB.slice(-30) })) } catch (e) {}   // v26: pl = the user wants music (S.playing is briefly false during a stall)
+  try { const pos = au.readyState > 0 ? Math.floor(au.currentTime || 0) : (S.rp || 0); store.set(SAVE_K, JSON.stringify({ cur: S.cur, q: S.queue.slice(Math.max(0, S.qi), S.qi + 40), pos, pl: (S.playing || (interrupted && !userPaused)) ? 1 : 0, ts: Date.now(), hb: HB.slice(-30) })) } catch (e) {}   // v23.8-fix: pl = was it playing
 }
 addEventListener('pagehide', () => saveLast(true));
 document.addEventListener('visibilitychange', () => { if (document.hidden) saveLast(true) });
@@ -976,30 +888,14 @@ async function restoreLast() {
      only SHOWN - it must sit there paused until the user taps play. Before, `wasPlaying` came from
      the saved flag and the song started on its own the moment the app opened. Tapping any song in
      the list still plays it immediately, exactly like before. */
-  /* v26 FIX ("website restart karne par gaane band ho jaate hain"):
-     the saved flag `pl` (was it playing when the app was closed / reloaded) was written but NEVER
-     read - the song always came back PAUSED. Now, if it was playing, it continues by itself at the
-     same second. If the user had paused it, it stays paused (that is still respected). */
-  const wasPlaying = !!d.pl;
-  S.queue = q.length ? q : [t]; S.qi = 0; S.cur = t; S.orig = null;
-  userPaused = !wasPlaying; WANT_PLAY = wasPlaying; S.rp = +d.pos || 0;
+  const WANT_PLAY = d.pl === 1 && Date.now() - (+d.ts || 0) < 6 * 3600 * 1000;   // v25.14-fix (BUG 5): the saved 'was playing' flag is read now
+  S.queue = q.length ? q : [t]; S.qi = 0; S.cur = t; S.orig = null; userPaused = !WANT_PLAY; S.rp = +d.pos || 0;
   S.playing = false;
   (Array.isArray(d.hb) ? d.hb : []).forEach(x => { try { HB.push(nt(x)) } catch (e) {} });
   const id = ytId(t); let src = '';
   if (id && S.dl[id]) { try { const r = await idbTx('songs', 'readonly', s => s.get(id)); if (r && r.blob) src = blobUrl = URL.createObjectURL(r.blob) } catch (e) {} }
   if (!src && navigator.onLine) src = streamUrl(t);
-  if (src) {
-    const go = () => {
-      au.removeEventListener('loadedmetadata', go);
-      try { if (S.rp > 1) au.currentTime = S.rp } catch (e) {}
-      if (wasPlaying) { userPaused = false; WANT_PLAY = true; fadeSet(document.hidden ? 1 : 0, true); playNow(); fadeTo(1, 400) }
-      else au.pause();
-      ui(); nativeSync(true)
-    };
-    au.addEventListener('loadedmetadata', go);
-    try { au.preload = wasPlaying ? 'auto' : 'metadata' } catch (e) {}
-    au.src = src
-  }
+  if (src) { const go = () => { au.removeEventListener('loadedmetadata', go); try { if (S.rp > 1) au.currentTime = S.rp } catch (e) {} if (WANT_PLAY) playNow(); else au.pause(); ui(); nativeSync(true) }; au.addEventListener('loadedmetadata', go); try { au.preload = WANT_PLAY ? 'auto' : 'metadata' } catch (e) {} au.src = src }
   mediaMeta(t); ui();
 }
 /* v24.4: playback has priority over downloads. While a song is starting (until it really plays, max 9 s) downloads wait,
@@ -1017,7 +913,7 @@ let FADE_END = 0;
 let STARTING = 0, STARTING_T = 0;
 const starting = () => STARTING && STARTING === PT && Date.now() - STARTING_T < 8000;
 async function startPhone(byUser, back) {
-  const t = S.queue[S.qi]; if (!t) return; userPaused = false; WANT_PLAY = true;
+  const t = S.queue[S.qi]; if (!t) return; userPaused = false;
   const my = ++PT; PRE_EARLY = HOLD_T ? my : 0; STARTING = my; STARTING_T = Date.now(); clearTimeout(stallT); clearTimeout(swT); clearTimeout(errT); clearTimeout(startWD); clearTimeout(resumeT);
   FADE_END = 0; if (!au.paused && !au.ended && au.getAttribute('src') && fadeM > .05) { FADE_END = Date.now() + 320; fadeTo(0, 320) }
   if (byUser) HB.length = 0;   // v24.3: a song you start yourself has nothing before it
@@ -1096,20 +992,6 @@ setInterval(() => {
   const age = Date.now() - WANT.t; if (age < 2500 || age > 30000 || WANT.n >= 8 || au.error) return;
   WANT.n++; au.play().catch(() => {});
 }, 2000);
-/* v26 KEEP-ALIVE: the single guarantee the user asked for - "gaana ruke na".
-   If the user wants music (WANT_PLAY) and the player is stopped for ANY reason that is not a real
-   pause and not an error, start it again. It works in the background too (a game in front is
-   exactly when this matters). Cheap: one check every 4 s, nothing is fetched. */
-setInterval(() => {
-  try {
-    if (!WANT_PLAY || userPaused || interrupted || !S.cur || mode() !== 'phone') return;
-    if (starting() || !navigator.onLine) return;
-    if (!au.getAttribute('src')) { startPhone(false); return }   // v26: nothing loaded -> load it again
-    if (!au.paused || au.ended || au.error) return;
-    if (au.readyState < 2) return;      // still loading: the 'waiting' / recover() path handles it
-    au.play().catch(() => {});
-  } catch (e) {}
-}, 4000);
 au.addEventListener('playing', () => { WANT.n = 0; if (HOLD_T) { HOLD_T = 0; try { ui() } catch (e) {} } });
 /* v23.8-fix5: same quality as the player (was always the premium high stream) */
 const streamUrlQ = t => streamUrlBr(t, aqTier());
@@ -1214,11 +1096,7 @@ function playFrom(list, i, asQueue, whole) {
   else { ALB_NEXT = false; discordPlay(whole ? list : [list[i]], whole ? i : 0) }
 }
 async function ctl(a, body) { if (!S.gid) return toast('Join a voice channel in Discord first'); try { await api(`/api/guilds/${S.gid}/${a}`, { method: 'POST', body: body || undefined }); poll() } catch (e) { toast(e.message) } }
-let userPaused = false, resumeT = null, skipFade = false, interrupted = false;   // v23.8-fix (BUG 2D)
-/* v26: WANT_PLAY = the user WANTS music right now (set by play / a tapped song / the notification
-   play button, cleared only by a real pause). The keep-alive watchdog below uses it to bring the
-   song back after ANY silent stop (audio focus, a game, the WebView being frozen). */
-let WANT_PLAY = false;
+let userPaused = false, resumeT = null, skipFade = false, interrupted = false, interruptedAt = 0;   // v23.8-fix (BUG 2D)
 /* v23.8-fix4 (status-bar chip / media card tapped): the native side calls this when the user taps
    the Android 16 chip or the card. It starts the song that is shown - right there in the background,
    so the user does not even have to wait for the screen to come up. If nothing was loaded yet the
@@ -1232,7 +1110,7 @@ window.LMPlayFromChip = function () {
     if (au.paused || !S.playing) act.toggle();
   } catch (e) {}
 };
-const act = {  toggle() { if (mode() === 'phone') { if (!S.cur) return; if (au.paused) { userPaused = false; WANT_PLAY = true; if (!au.getAttribute('src') || au.error) startPhone(false); else au.play() } else { userPaused = true; WANT_PLAY = false; au.pause() } } else ctl(S.playing ? 'pause' : 'resume') },
+const act = {  toggle() { if (mode() === 'phone') { if (!S.cur) return; if (au.paused) { userPaused = false; if (!au.getAttribute('src') || au.error) startPhone(false); else au.play() } else { userPaused = true; au.pause() } } else ctl(S.playing ? 'pause' : 'resume') },
   async next(auto) {
     if (mode() !== 'phone') return ctl('skip');
     if (auto !== true) holdStart();
@@ -1241,9 +1119,9 @@ const act = {  toggle() { if (mode() === 'phone') { if (!S.cur) return; if (au.p
     if (S.qi + 1 < S.queue.length) { S.qi++; startPhone(false) }
     else if (S.rep === 'all' && S.queue.length) { S.qi = 0; startPhone(false) }
     else if (S.auto && navigator.onLine && await moreLikeThis()) { S.qi++; startPhone(false) }
-    else if (albOnly() && S.rep !== 'all') { userPaused = true; WANT_PLAY = false; au.pause(); toast('Album finished') }
+    else if (albOnly() && S.rep !== 'all') { userPaused = true; au.pause(); toast('Album finished') }
     else if (S.queue.length > 1) { S.qi = 0; startPhone(false) }
-    else { userPaused = true; WANT_PLAY = false; au.pause(); toast('End of queue') }
+    else { userPaused = true; au.pause(); toast('End of queue') }
   },
   prev() {
     if (mode() !== 'phone') return ctl('previous');
@@ -1266,32 +1144,29 @@ au.addEventListener('pause', () => {
   const natural = !S.cur || au.ended || !!au.error || mode() !== 'phone' || starting()
     || (au.duration && au.duration - au.currentTime < .4) || au.currentTime <= .5;
   if (userPaused || natural) { interrupted = false; return }
-  /* v26 FIX ("game chalate waqt gaane band ho jaate hain"): a pause the user did NOT ask for is an
-     INTERRUPTION (a game taking the audio focus, a notification, a voice note, the screen going
-     off). The old v23.8-fix7 code set userPaused = true here, so the music stayed stopped FOR EVER
-     and even the lock-screen play button looked dead. Now the song remembers that it was
-     interrupted and comes back by itself as soon as it can. A real user pause still stops it
-     (act.toggle / the notification pause set userPaused = true BEFORE au.pause(), so it never
-     reaches this line). */
-  interrupted = true; clearTimeout(resumeT); resumeAfterInterruption();
+  /* v25.14-fix (BUG 2): a pause the user did not ask for (a game / another app took the audio focus) is an INTERRUPTION,
+     not a decision. userPaused stays false, the song comes back by itself (retries + 4 s keep-alive watchdog below). */
+  interrupted = true; interruptedAt = Date.now();
   try { nativeSync(true); ui() } catch (e) {}
+  resumeAfterInterruption();
 });
+setInterval(() => {   // keep-alive: also works while a game is in front (document.hidden) - up to 2 min after the interruption
+  if (!interrupted || userPaused || !S.cur || mode() !== 'phone' || !au.paused || au.ended || au.error || !au.getAttribute('src')) return;
+  if (Date.now() - interruptedAt > 120000) { interrupted = false; return }
+  au.play().catch(() => {});
+}, 4000);
 function resumeAfterInterruption() {
   clearTimeout(resumeT);
   /* v23.8-fix: only short interruptions are retried here (a notification, a voice note, a reel).
      A long phone call must NOT be fought for audio focus, so after ~17 s we stop and wait for the app
      to come back to the front (visibilitychange / focus below resumes it at once). */
-  /* v26: a game / notification can hold the audio focus for a while, so the retries now go on for
-     ~50 s instead of ~17 s, and when they run out `interrupted` stays true: the moment the app comes
-     back to the front (or the phone is unlocked) the song continues at once. */
-  const tries = [800, 1500, 3000, 5000, 8000, 12000, 20000];
+  const tries = [900, 2500, 5000, 8000, 10000, 12000, 15000];   // 7 tries, about 53 s
   let i = 0;
   const step = () => {
     if (!interrupted || userPaused || !S.cur || au.error || !au.paused) { interrupted = false; return }
-    if (!navigator.onLine) { resumeT = setTimeout(step, 4000); return }
     au.play().catch(() => {});
     if (i < tries.length) resumeT = setTimeout(step, tries[i++]);
-    else { ui() }     // still busy: stays interrupted, resumes on return to the app
+    else { ui() }     // still busy: the 4 s watchdog goes on until 2 min, then one tap brings it back
   };
   resumeT = setTimeout(step, tries[i++]);
 }
@@ -1340,6 +1215,14 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pageshow', msWake);
 window.addEventListener('focus', () => { msWake(); if (interrupted && !userPaused && au.paused) { clearTimeout(resumeT); resumeAfterInterruption() } });   // v23.8-fix (BUG 2D)
 const altQ = t => [fb(t)].filter(x => x.trim());   // v24.3: only the SAME song (its own id, then its exact title + artist) - never another upload or spelling
+let waitNet = false;
+window.addEventListener('online', () => {   // network is back -> the song continues by itself
+  if (!waitNet) return; waitNet = false;
+  if (userPaused || !S.cur || mode() !== 'phone' || !au.getAttribute('src') || au.src.startsWith('blob:')) return;
+  const s0 = au.src, p0 = au.currentTime || 0; stallN = 0;
+  au.addEventListener('loadedmetadata', () => { try { if (p0 > 0.5) au.currentTime = p0 } catch (e) {} playNow() }, { once: true });
+  try { au.src = s0; au.load() } catch (e) {}
+});
 au.addEventListener('error', async () => {
   if (!au.src || starting()) return;   // v23.8: the OLD source breaking while a tapped song loads is not about the new song
   const ct = S.cur;
@@ -1359,7 +1242,7 @@ au.addEventListener('error', async () => {
   const gone = st === 404 || st === 410;
   if (st === 429 && ct && ct === S.cur) { preDrop(); try { CURP.ctl && CURP.ctl.abort() } catch (e) {} PFAIL.n = Math.min(PFAIL.n, 1) }   // v23.6: server says 'too many open' -> free our own extra streams first, then retry the same song
   if (!gone && ct && ct === S.cur) {
-    if (!navigator.onLine) { interrupted = true; ui(); return }   // v26: comes back by itself when the internet returns (was: stayed paused for ever)
+    if (!navigator.onLine) { waitNet = true; ui(); return }   // v25.14-fix (bonus): offline is NOT a user pause
     const wait = [1500, 3000, 5000, 8000, 12000][PFAIL.n++];
     if (wait) {
       clearTimeout(errT); const s0 = au.src, c0 = S.cur;
@@ -1373,30 +1256,11 @@ au.addEventListener('error', async () => {
 });
 
 /* ───────── smooth playback: stall recovery ───────── */
-let stallT = 0, stallN = 0, errT = 0, startWD = 0, lastRecover = 0; const PFAIL = { n: 0 };
+let stallT = 0, stallN = 0, errT = 0, startWD = 0; const PFAIL = { n: 0 };
 function recover(why) {
-  /* v26 FIX: the old code gave up for ever after 3 stalls (`stallN >= 3`), and on a KB-level
-     connection 3 stalls happen in the first minute -> the song stayed dead until a manual tap.
-     Now there is no hard limit, only a 2.5 s gap between two recoveries (so it can never spin),
-     and a downloaded (blob) song is simply started again instead of being reloaded. */
-  if (starting() || !au.src || !navigator.onLine) return false;
-  /* v26: if there is still audio buffered ahead, do NOT reload (a reload throws that buffer away and
-     turns a small stall into a long gap). Just make sure the player is running. */
-  try {
-    if (bufAhead() > 1.5 && au.readyState >= 2) {
-      if (WANT_PLAY && !userPaused && au.paused) au.play().catch(() => {});
-      return true;
-    }
-  } catch (e) {}
-  const now = Date.now(); if (now - lastRecover < 2500) return false; lastRecover = now;
-  stallN++;
-  if (au.src.startsWith('blob:')) { if (WANT_PLAY && !userPaused) au.play().catch(() => {}); return true }
-  const pos = au.currentTime || 0, src = au.src;
-  try {
-    au.src = src; au.load();
-    const go = () => { au.removeEventListener('loadedmetadata', go); if (pos > 1) au.currentTime = pos; if (WANT_PLAY && !userPaused) au.play().catch(() => {}) };
-    au.addEventListener('loadedmetadata', go)
-  } catch (e) { return false }
+  if (starting() || !au.src || au.src.startsWith('blob:') || !navigator.onLine || stallN >= 3) return false;
+  stallN++; const pos = au.currentTime || 0, src = au.src;
+  try { au.src = src; au.load(); const go = () => { au.removeEventListener('loadedmetadata', go); if (pos > 1) au.currentTime = pos; au.play().catch(() => {}) }; au.addEventListener('loadedmetadata', go) } catch (e) { return false }
   return true;
 }
 au.preload = 'auto';
@@ -1408,11 +1272,7 @@ let swT = 0;
    (black screen), so it is gone for good. A real stall is handled by recover() below, which reloads the
    SAME stream at the current position - no second copy, no blob. */
 function smoothSwap() { /* intentionally empty - see recover() */ }
-/* v26: on a weak / KB-level link 6.5 s is not enough to refill the buffer, and reloading the stream
-   threw away what was already buffered -> a stall became a stop. On a weak net we now wait 15 s
-   before touching the stream (it usually recovers by itself), and recover() never reloads while
-   there is still audio buffered ahead. */
-au.addEventListener('waiting', () => { clearTimeout(stallT); clearTimeout(swT); swT = setTimeout(() => { if (!au.paused && au.readyState < 3) smoothSwap() }, 1800); stallT = setTimeout(() => { if (!au.paused && au.readyState < 3) recover('stall') }, dsOn() ? 15000 : 6500) });
+au.addEventListener('waiting', () => { clearTimeout(stallT); clearTimeout(swT); swT = setTimeout(() => { if (!au.paused && au.readyState < 3) smoothSwap() }, 1800); stallT = setTimeout(() => { if (!au.paused && au.readyState < 3) recover('stall') }, 6500) });
 ['playing', 'canplay', 'pause', 'emptied'].forEach(e => au.addEventListener(e, () => { clearTimeout(stallT); clearTimeout(swT) }));
 const bufAhead = () => { try { return au.buffered.length ? au.buffered.end(au.buffered.length - 1) - au.currentTime : 0 } catch (e) { return 0 } };
 document.addEventListener('visibilitychange', () => { if (document.hidden) setTimeout(() => { if (document.hidden && S.playing && !fullyLoaded() && bufAhead() < 6) smoothSwap() }, 1500) });   // v25.3: swapping the source ALWAYS makes a gap (and a background WebView can delay the restart), so it is done only when the buffer is almost empty (was < 20 s = swap right when you leave the app)
@@ -1530,7 +1390,7 @@ au.addEventListener('play', () => { if (AX && AX.ctx.state === 'suspended') AX.c
 document.addEventListener('visibilitychange', () => { if (AX && AX.ctx.state === 'suspended' && !au.paused) AX.ctx.resume().catch(() => {}) });
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession;
-  [['play', () => { userPaused = false; WANT_PLAY = true; au.play() }], ['pause', () => { userPaused = true; WANT_PLAY = false; au.pause() }], ['stop', () => { userPaused = true; WANT_PLAY = false; au.pause() }], ['nexttrack', () => act.next()], ['previoustrack', act.prev],
+  [['play', () => { userPaused = false; au.play() }], ['pause', () => { userPaused = true; au.pause() }], ['stop', () => { userPaused = true; au.pause() }], ['nexttrack', () => act.next()], ['previoustrack', act.prev],
    ['seekbackward', d => { au.currentTime = Math.max(0, au.currentTime - (d.seekOffset || 10)) }], ['seekforward', d => { au.currentTime = Math.min(au.duration || 1e9, au.currentTime + (d.seekOffset || 10)) }],
    ['seekto', d => { au.currentTime = d.seekTime }]].forEach(([k, f]) => { try { ms.setActionHandler(k, f) } catch (e) {} });
 }
@@ -1554,7 +1414,7 @@ let sleepT = null, sleepEnd = false;
 function setSleep(min) {
   clearTimeout(sleepT); sleepEnd = false;
   if (min === 'end') { sleepEnd = true; toast('Will stop after this song') }
-  else if (min) { sleepT = setTimeout(() => { userPaused = true; WANT_PLAY = false; au.pause(); sleepT = null; ui(); toast('Sleep timer: music stopped') }, min * 60000); toast(`Music stops in ${min} min`) }
+  else if (min) { sleepT = setTimeout(() => { userPaused = true; au.pause(); sleepT = null; ui(); toast('Sleep timer: music stopped') }, min * 60000); toast(`Music stops in ${min} min`) }
   else toast('Sleep timer off');
   closeSheet(); ui();
 }
@@ -2172,7 +2032,7 @@ async function downloads(inHome) {
   if (inHome) { if ($('#h1')) $('#h1').outerHTML = h } else view.innerHTML = h;
 }
 
-/* ───────── playlist cover photo + background (v24.0): stored on the server, shown everywhere the playlist shows ───────── */
+/* ───────── playlist cover photo + background (v23.9): stored on the server, shown everywhere the playlist shows ───────── */
 const PA = { map: {}, blob: new Map(), kind: '', code: '' };
 const plc = c => esc(String(c || '').toUpperCase());
 async function plArtLoad() { try { const d = await api('/api/app/pl-art'); PA.map = (d && d.art) || {}; plArtApply() } catch (e) {} }
@@ -2507,7 +2367,7 @@ async function you() {
     <div class="setrow" data-a="set-bass"><div>Bass boost<div class="sub">Deep, punchy bass. Off = natural bass of the song. Premium also gets cleaner sound</div></div>${sw(store.get('lm-bass') === '1')}</div>
     <div class="setrow" data-a="set-duck"><div>Auto volume (game mode)<div class="sub">Music drops to 35% when you switch to a game or another app, and comes back when you return. Never stops.</div></div>${sw(store.get('lm-duck2') === '1')}</div>
     <div class="setrow" data-a="set-haptic"><div>Vibration feedback</div>${sw(S.haptic)}</div>
-    <div class="setrow"><div>Data saver <span style="opacity:.6;font-weight:600">\u00b7 Automatic</span><div class="sub">Turns ON by itself when the internet is weak or gone, and OFF again when it is good. There is nothing to set.</div></div><span id="ds-state" style="font-weight:700;opacity:.75;font-size:13px">${dsOn() ? 'ON' : 'OFF'}</span></div>
+    <div class="setrow"><div>Data saver<div class="sub">Automatic - turns on by itself on a slow / 2G / data-saver connection (lower sound quality, small covers) and off again when the network is good.</div></div><span style="font-weight:700;opacity:.7;font-size:13px">${dsOn() ? 'ON' : 'OFF'}</span></div>
     <div class="setrow" data-a="set-aq"><div>Audio quality<div class="sub" id="aq-sub">${aqLabel()}. Tap to change.</div></div><span style="font-weight:700;opacity:.7;font-size:13px">${aqManual() >= 0 ? 'Fixed' : 'Auto'}</span></div>
     ${NAT ? `<div class="setrow" data-a="set-autoupd"><div>Auto-update<div class="sub">Download new versions by itself (you tap Install). Never while music plays.</div></div>${sw(store.get('lm-autoupd') !== '0')}</div>` : ''}</div>
   ${NAT && S.sync && S.sync.stats ? statsBox(S.sync.stats) : ''}
@@ -3447,7 +3307,7 @@ document.addEventListener('click', async e => {
   else if (a === 'native-login-google') { if (bridge && bridge.login) { bridge.login(NAT + '/auth/google/app'); const b = $('#lg-gg'); if (b) { b.disabled = true; b.querySelector('span').textContent = 'Waiting for Google…'; setTimeout(() => { b.disabled = false; b.querySelector('span').textContent = 'Login with Google' }, 25000) } } else toast('Open this inside the Legacy Music app') }
   else if (a === 'native-login') { if (bridge && bridge.login) { bridge.login(NAT + '/auth/app'); const b = $('#lg-go'); if (b) { b.disabled = true; b.querySelector('span').textContent = 'Waiting for Discord…'; setTimeout(() => { b.disabled = false; b.querySelector('span').textContent = 'Login with Discord' }, 25000) } } else toast('Open this inside the Legacy Music app') }
 });
-au.addEventListener('timeupdate', () => { if (sleepEnd && au.duration && au.duration - au.currentTime < .6) { sleepEnd = false; userPaused = true; WANT_PLAY = false; au.pause(); ui(); toast('Sleep timer: music stopped') } });
+au.addEventListener('timeupdate', () => { if (sleepEnd && au.duration && au.duration - au.currentTime < .6) { sleepEnd = false; userPaused = true; au.pause(); ui(); toast('Sleep timer: music stopped') } });
 
 /* ───────── APK extras: playback speed, styles ───────── */
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
@@ -3611,8 +3471,8 @@ function nativeSync(force) {
 window.lmCmd = c => {          // lock screen + notification buttons (the Android MediaSession sends these)
   c = String(c || '');
   if (c === 'toggle') act.toggle();
-  else if (c === 'play') { userPaused = false; WANT_PLAY = true; if (!au.getAttribute('src') || au.error) startPhone(false); else au.play().catch(() => {}) }
-  else if (c === 'pause') { userPaused = true; WANT_PLAY = false; au.pause() }
+  else if (c === 'play') { userPaused = false; if (!au.getAttribute('src') || au.error) startPhone(false); else au.play().catch(() => {}) }
+  else if (c === 'pause') { userPaused = true; au.pause() }
   else if (c === 'next') act.next(); else if (c === 'prev') goPrev(true);
   else if (c === 'like') { if (S.cur) likeToggle(S.cur) }
   else if (c === 'shuffle') shuffleToggle();
@@ -3768,30 +3628,14 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
   if (NAT && !TOK) return showLogin();
   if (NAT) { await refreshTokens(); if (!TOK) return; setInterval(refreshTokens, 4 * 3600 * 1000) }
   try {
-    /* v26-fix7: a cold start (radio just waking up, phone switching Wi-Fi/mobile data, busy server) made the FIRST request fail and the app showed a network error until you pulled down
-       to refresh. Now the two start requests are retried a few times with growing waits before giving up. Login errors (401) and update-required (426) are NOT retried. */
-    const lmTry = async f => {
-      for (let i = 0; ; i++) {
-        try { return await f() }
-        catch (e) {
-          const transient = e && (e.offline || e.status === 429 || e.status === 408 || e.status >= 500);
-          if (!transient || i >= 4) throw e;
-          await new Promise(r => setTimeout(r, 700 * (i + 1)));
-        }
-      }
-    };
-    const [me, cfg] = await Promise.all([lmTry(() => api('/api/me')), lmTry(() => api('/api/app/config'))]);
+    const [me, cfg] = await Promise.all([api('/api/me'), api('/api/app/config')]);
     S.me = me; S.cfg = cfg; S.offline = false; store.set('lm-me', JSON.stringify(me)); store.set('lm-cfg', JSON.stringify(cfg));
     try { S.prof = await api('/api/app/profile') } catch (e) { S.prof = null }   // older server without profile_api.py: app works as before
   } catch (e) {
     const me = jget('lm-me', null), cfg = jget('lm-cfg', null);
     if (e.status === 426) return;
     if (me && cfg && (e.offline || !navigator.onLine)) { S.me = me; S.cfg = cfg; S.offline = true; toast("You're offline. Showing your downloads.") }
-    else {
-      view.innerHTML = `<div class="empty">${esc(e.message)}<br><br><button class="btn sm" onclick="location.reload()">Retry</button></div>`;
-      addEventListener('online', () => { if (!S.me) location.reload() }, { once: true });   // v26-fix7: internet is back -> load by itself, no manual refresh needed
-      return
-    }
+    else { view.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return }
   }
   if (!S.prof) S.prof = jget('lm-prof', null);
   applyProfile(S.prof);
@@ -3814,10 +3658,9 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
   route(); poll(); restoreLast();
   /* v23.8-fix5: measure the real internet speed (Mbps) a few seconds after the app is up, then at
      most every 15 min, and again whenever the connection changes. The result picks the audio quality. */
-  try { dsAuto() } catch (e) {}   // v26: Data saver starts in the right state at once
   setTimeout(() => { try { aqProbe() } catch (e) {} }, 6000);
   setInterval(() => { if (!document.hidden) { try { aqProbe() } catch (e) {} } }, 10 * 60000);
-  try { const nc = navigator.connection; if (nc && nc.addEventListener) nc.addEventListener('change', () => { AQ_TIER = -1; try { dsAuto() } catch (e) {} try { aqProbe(true) } catch (e) {} }) } catch (e) {}
+  try { const nc = navigator.connection; if (nc && nc.addEventListener) nc.addEventListener('change', () => { AQ_TIER = -1; try { aqProbe(true) } catch (e) {} }) } catch (e) {}
   if (!NAT && 'serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(reg => {
       const watch = w => w && w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) showUpdate({ notes: 'New app files are ready.' }) });
