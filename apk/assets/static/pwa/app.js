@@ -68,7 +68,7 @@ class NativeAudio {
   constructor(el) {
     this.el = el; this._L = {}; this._mode = 'n';
     this._src = ''; this._err = null; this._ended = false; this._adopt = false; this._lazy = false; this._lazyStart = 0;
-    this._paused = true; this._vol = 1; this._rate = 1; this._cmdTs = 0; this._loadTs = 0; this._nextUrl = '';
+    this._paused = true; this._vol = 1; this._rate = 1; this._cmdTs = 0; this._loadTs = 0; this._nextUrl = ''; this._known = new Set(); this._advSeen = ''; this._advUrl = '';
     this._s = 0; this._pw = 0; this._p = 0; this._tAt = 0; this._d = NaN; this._b = 0; this._u = ''; this._evSeen = 0;
     this.preload = 'auto'; this.crossOrigin = null; this.defaultPlaybackRate = 1;
     ['ended', 'error', 'loadedmetadata', 'pause', 'play', 'playing', 'seeked', 'timeupdate', 'waiting'].forEach(t => {
@@ -100,9 +100,13 @@ class NativeAudio {
     this._d = j.d > 0 ? j.d / 1000 : NaN;
     if (j.u) this._u = j.u;
     const pw = !!j.pw;
+    /* the native player moved on by itself (the next queued song started, maybe several songs while this page was throttled in the
+       background): the page hands over and catches its queue up (see the 'ended' handler) */
+    if (j.u && j.u !== this._src && this._known.has(j.u) && this._advSeen !== j.u) {
+      this._advSeen = j.u; this._advUrl = j.u; this._adopt = true; this._ended = true; this._emit('ended');
+    }
     for (const e of (j.ev || [])) {
-      if (e === 'advanced') { this._ended = true; this._adopt = true; this._emit('ended') }   // the next song started by itself: the page hands over
-      else if (e === 'ended') { this._ended = true; this._emit('ended') }
+      if (e === 'ended') { this._ended = true; this._emit('ended') }
       else if (e === 'error') { this._err = { code: 4, message: j.er || 'native error' }; this._emit('error') }
       else if (e === 'loadedmetadata' || e === 'seeked' || e === 'waiting') this._emit(e);
       else if (e === 'playing' && !this._paused) this._emit('playing');
@@ -148,7 +152,7 @@ class NativeAudio {
   set playbackRate(r) { r = +r > 0 ? +r : 1; this._rate = r; try { this.el.playbackRate = r } catch (e) {} try { bridge.plRate(r) } catch (e) {} }
   get src() { return this._src }
   set src(u) {
-    u = String(u || ''); this._ended = false; this._err = null; this._cmdTs = Date.now(); this._loadTs = Date.now();
+    u = String(u || ''); this._ended = false; this._err = null; this._cmdTs = Date.now(); this._loadTs = Date.now(); this._advSeen = '';
     if (!u) { this.removeAttribute('src'); return }
     this._src = u;
     if (/^(blob:|data:)/i.test(u) || u.indexOf(NAT + '/') !== 0) {   // a downloaded song (or a URL the native player may not open): the real <audio> element plays it
@@ -172,14 +176,14 @@ class NativeAudio {
   _nativeLoad(u, startMs, adopt) {
     try {
       bridge.plLoad(u, startMs || 0, !!adopt);
-      if (this._nextUrl === u) this._nextUrl = '';
-      else if (this._nextUrl) bridge.plNext(this._nextUrl);      // a load replaces the queue: queue the next song again
+      this._nextUrl = ''; this._known = new Set();               // a load changes the native queue: nativeQSync() hands the list over again (within a moment)
+      try { NQ.sig = '' } catch (e) {}
     } catch (e) {}
   }
-  _next(u) {                                                     // the hidden "preload" element: the next song goes into the native queue
-    u = String(u || ''); if (u && u.indexOf(NAT + '/') !== 0) u = '';
-    this._nextUrl = u;
-    if (this._mode === 'n' && !this._lazy && this._src) { try { bridge.plNext(u) } catch (e) {} }
+  _next(u) {                                                     // the next songs (urls, one per line) go into the native queue
+    const arr = String(u || '').split('\n').filter(x => x && x.indexOf(NAT + '/') === 0).slice(0, 6);
+    this._nextUrl = arr.join('\n'); this._known = new Set(arr);
+    if (this._mode === 'n' && !this._lazy && this._src) { try { bridge.plNext(this._nextUrl) } catch (e) {} }
   }
   getAttribute(n) { if (n === 'src') return this._src || null; if (n === 'crossorigin') return this.crossOrigin; return null }
   removeAttribute(n) {
@@ -635,6 +639,31 @@ function streamUrlBr(t, tier) {
   return withMt(U(base + '&av=' + CV + '&hq=' + (T.hq && isPrem() ? 1 : 0) + (T.ds ? '&ds=1' : '') + (AQ_BR ? '&br=' + T.br : '')));
 }
 const streamUrl = t => streamUrlBr(t, aqTier());
+/* v27: THE NEXT 5 SONGS LIVE IN THE NATIVE PLAYER'S QUEUE. ExoPlayer plays them one after the other (gapless) and keeps going while this page is
+   throttled / asleep in the background or a game is in front. The page only keeps the list up to date (and catches its own queue up when it wakes). */
+const NQ = { sig: '', url: {} };   // url: track key -> the url handed to the native player (never changes while the song is queued, so a quality change cannot re-download it)
+function nativeQSync(force) {
+  try {
+    if (!NATAU || mode() !== 'phone' || !S.cur || !navigator.onLine) return;
+    if (!au._src || au._lazy || au._mode !== 'n') return;
+    const list = [];
+    if (S.rep !== 'one') {
+      for (let k = 1; k <= 5; k++) {
+        const n = S.queue[S.qi + k]; if (!n) break;
+        const key = preKey(n); if (!key) break;
+        if (ytId(n) && S.dl[ytId(n)]) break;   // a downloaded song plays in the WebView: the native queue stops before it
+        const u = NQ.url[key] || (NQ.url[key] = streamUrl(n));
+        list.push([key, u]);
+      }
+    }
+    const keepK = new Set(list.map(x => x[0])); keepK.add(preKey(S.cur));
+    for (const k of Object.keys(NQ.url)) if (!keepK.has(k)) delete NQ.url[k];
+    const sig = list.map(x => x[1]).join('\n');
+    if (!force && sig === NQ.sig) return;
+    NQ.sig = sig; au._next(sig);
+  } catch (e) {}
+}
+if (NATAU) setInterval(() => nativeQSync(true), 4000);   // also repeats the list: a hand-over that arrived while the service was still starting is never lost
 let PT = 0, blobUrl = '', warmed = '';
 /* v24: the 3 songs after the current one are prepared on the server one by one (the server finds + keeps their stream), so the next song starts at once.
    The window slides: every time a new song starts, the song that is now 3rd ahead gets prepared. */
@@ -695,9 +724,8 @@ const preKey = t => t && (ytId(t) || t.uri || '');   // v23.8-fix6: NO tier in t
        keeps one shared media cache per renderer, so when the current song ends and we point `au` at the
        same URL, the data is already there -> the next song starts at once.
    Memory: nothing is kept in JS. The media cache holds a small window and drops it by itself. */
-const pre = NATAU ? {   // v27: the next song is queued in the NATIVE player (ExoPlayer buffers it and starts it gaplessly, even when this page sleeps)
-  set src(u) { au._next(u) }, get src() { return au._nextUrl },
-  removeAttribute() { au._next('') }, load() {}
+const pre = NATAU ? {   // v27: not used - the next songs are queued in the NATIVE player by nativeQSync() below
+  set src(u) {}, get src() { return '' }, removeAttribute() {}, load() {}
 } : (() => {
   try {
     const el = document.createElement('audio');
@@ -889,6 +917,7 @@ const WN = { key: '' };
    same URL to the player, so the next track begins with no gap and with no second download. Nothing is
    kept in the JS heap (the old version held the whole song as a Blob = up to 40 MB = GC stutter). */
 async function preloadNext() {
+  if (NATAU) { nativeQSync(); return }   // v27: the native player owns the queue
   try {
     if (mode() !== 'phone' || !S.cur || !navigator.onLine) return;   // BUG 2B: no document.hidden here
     const c = navigator.connection;
@@ -1086,7 +1115,7 @@ const starting = () => STARTING && STARTING === PT && Date.now() - STARTING_T < 
 async function startPhone(byUser, back) {
   const t = S.queue[S.qi]; if (!t) return; userPaused = false;
   const my = ++PT; PRE_EARLY = HOLD_T ? my : 0; STARTING = my; STARTING_T = Date.now(); clearTimeout(stallT); clearTimeout(swT); clearTimeout(errT); clearTimeout(startWD); clearTimeout(resumeT);
-  FADE_END = 0; if (!au.paused && !au.ended && au.getAttribute('src') && fadeM > .05) { FADE_END = Date.now() + 320; fadeTo(0, 320) }
+  FADE_END = 0; if (!NATAU && !au.paused && !au.ended && au.getAttribute('src') && fadeM > .05) { FADE_END = Date.now() + 320; fadeTo(0, 320) }   // v27: native = no fade, a tapped song starts at once
   if (byUser) HB.length = 0;   // v24.3: a song you start yourself has nothing before it
   else if (!back && S.cur && S.cur !== t && (S.cur.uri || fb(S.cur)) !== (t.uri || fb(t))) { HB.push(S.cur); if (HB.length > 60) HB.shift() }
   S.cur = t; t._f = 0; t._bx = 0; warmed = '';
@@ -1098,7 +1127,8 @@ async function startPhone(byUser, back) {
      the player directly - Chromium's media cache already holds the data, so it starts with no gap and
      without a second download. (No Blob any more -> no 40 MB in the JS heap.) */
   let preSrc = '';
-  if (!src && PRE.url && PRE.key === preKey(t)) preSrc = PRE.url;
+  if (NATAU) { if (!src) preSrc = NQ.url[preKey(t)] || '' }   // v27: the url that is already in the native queue (so the player can take it over without reloading)
+  else if (!src && PRE.url && PRE.key === preKey(t)) preSrc = PRE.url;
   else if (PRE.key !== preKey(t)) preDrop();
   if (my !== PT) return;
   if (!src && !navigator.onLine) { STARTING = 0; toast("You're offline. Only downloaded songs play."); ui(); return }
@@ -1115,14 +1145,14 @@ async function startPhone(byUser, back) {
   }
   if (NAT && EQ_OK === null) eqPrime(src ? streamUrl(t) : url);   // v24: never waits - the very first launch plays at once, the sound chain starts with the next song
   if (FADE_END && Date.now() < FADE_END) { await new Promise(r => setTimeout(r, FADE_END - Date.now())); if (my !== PT) return }   // v23.10: the old song is quiet before the new one starts
-  const HID = document.hidden; FADE_END = 0; clearInterval(fadeIv); fadeIv = null; fadeSet(HID ? 1 : 0, true); srcCors = au.crossOrigin === 'anonymous';
+  const HID = document.hidden || NATAU; FADE_END = 0;   // v27: native player: full volume at once (no 0.55 s fade-in) clearInterval(fadeIv); fadeIv = null; fadeSet(HID ? 1 : 0, true); srcCors = au.crossOrigin === 'anonymous';
   { const mb = $('#mini-bar'); if (mb) { mb.style.transition = 'none'; mb.style.width = '0'; requestAnimationFrame(() => requestAnimationFrame(() => { mb.style.transition = '' })) } }
   STARTING = 0; stallN = 0; PFAIL.n = 0; clearTimeout(stallT); clearTimeout(errT); clearTimeout(startWD); try { au.preload = 'auto' } catch (e) {} au.src = url; eqApply(); playNow();
   /* v23.8-fix6: in the background setInterval is throttled, so a 550 ms fade-in could crawl for seconds = a quiet / laggy start. There the song starts at full volume at once; in front a song that came from the ready preload fades in over only 160 ms (no dip at the song change). */
   if (HID) fadeSet(1, true); else fadeTo(1, (preSrc && !byUser) ? 160 : 550);
   /* v23.8-fix2: the player has taken the preloaded URL over. Let the hidden element go, otherwise it
      would keep buffering the same file next to the player (double network on a slow connection). */
-  if (preSrc) { try { pre.removeAttribute('src'); pre.load() } catch (e) {} PRE.url = ''; PRE.key = ''; }
+  if (preSrc && !NATAU) { try { pre.removeAttribute('src'); pre.load() } catch (e) {} PRE.url = ''; PRE.key = ''; }
   startWD = setTimeout(() => { if (my === PT && !userPaused && !au.src.startsWith('blob:') && au.readyState < 3 && !au.error) recover('start') }, 10000);   // v24.5: nothing came in for 10 s -> load it again
   warmSoon();
   mediaMeta(t);
@@ -1343,7 +1373,25 @@ function resumeAfterInterruption() {
 }
 au.addEventListener('loadedmetadata', () => { mpos(true); nativeSync(true) });
 au.addEventListener('seeked', () => { mpos(true); nativeSync(true) });
-au.addEventListener('ended', () => { if (starting()) return; act.next(true) });   // v23.8: the OLD song ending while a tapped song loads must not start another song
+au.addEventListener('ended', () => {
+  if (starting()) return;
+  if (NATAU && au._advUrl) {   // v27: the native player already moved on (maybe several songs): put the page's queue on that song first
+    const u = au._advUrl; au._advUrl = '';
+    const key = Object.keys(NQ.url).find(k => NQ.url[k] === u);
+    if (key) { for (let j = S.qi + 1; j < S.queue.length; j++) { if (preKey(S.queue[j]) === key) { S.qi = j - 1; break } } }
+  }
+  act.next(true);
+});   // v23.8: the OLD song ending while a tapped song loads must not start another song
+if (NATAU) {   // v27: a rebuffer in the middle of a song = the internet is too slow for this quality -> the next songs ask for a lower tier (never changes the song that plays)
+  let lastDown = 0;
+  au.addEventListener('waiting', () => {
+    try {
+      if (aqManual() >= 0 || au.paused || Date.now() - au._cmdTs < 4000) return;   // a manual quality, a pause or a seek is not a weak network
+      const n = Date.now(); if (n - lastDown < 20000) return; lastDown = n;
+      if (aqTier() > 0) { AQ_TIER = aqTier() - 1; try { carKey = '' } catch (e) {} }
+    } catch (e) {}
+  });
+}
 let lastUi = 0;
 au.addEventListener('timeupdate', () => {
   /* v23.8-fix3 (lag): timeupdate fires ~4x per second and every call rebuilt a big part of the
