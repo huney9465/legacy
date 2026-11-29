@@ -28,6 +28,24 @@ URLS = {
     "apktool.jar": "https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar",
 }
 
+# ---- v27: native ExoPlayer (androidx.media3) -------------------------------------------------------
+# The song is played by ExoPlayer inside PlaybackService (a foreground service), NOT by the WebView's <audio>.
+# media3 + guava are downloaded here, compiled against, and dexed with D8 (R8 jar) into extra dex files.
+MEDIA3_VER = "1.4.1"
+GMAVEN = "https://dl.google.com/dl/android/maven2"
+MEDIA3_MODULES = ["media3-common", "media3-exoplayer", "media3-container", "media3-datasource",
+                  "media3-decoder", "media3-extractor", "media3-database"]
+LIB_JARS = {   # name -> list of candidate urls (first that downloads wins)
+    "guava.jar": ["https://repo1.maven.org/maven2/com/google/guava/guava/33.0.0-android/guava-33.0.0-android.jar",
+                  "https://repo1.maven.org/maven2/com/google/guava/guava/32.1.3-android/guava-32.1.3-android.jar"],
+    "failureaccess.jar": ["https://repo1.maven.org/maven2/com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2.jar",
+                          "https://repo1.maven.org/maven2/com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar"],
+    "r8.jar": [GMAVEN + "/com/android/tools/r8/8.5.35/r8-8.5.35.jar",
+               GMAVEN + "/com/android/tools/r8/8.3.37/r8-8.3.37.jar",
+               GMAVEN + "/com/android/tools/r8/8.2.47/r8-8.2.47.jar",
+               "https://maven.google.com/com/android/tools/r8/8.5.35/r8-8.5.35.jar"],
+}
+
 
 def run(cmd, **kw):
     print("+", " ".join(cmd) if isinstance(cmd, list) else cmd, flush=True)
@@ -53,6 +71,39 @@ def fetch(name):
         except Exception as e:
             print("retry:", e)
     sys.exit(f"could not download {name}")
+
+
+def fetch_any(name, urls, min_size=10_000):
+    p = os.path.join(TOOLS, name)
+    if os.path.exists(p) and os.path.getsize(p) > min_size:
+        return p
+    os.makedirs(TOOLS, exist_ok=True)
+    last = None
+    for u in urls:
+        for i in range(2):
+            try:
+                print("downloading", u, flush=True)
+                urllib.request.urlretrieve(u, p)
+                if os.path.getsize(p) > min_size:
+                    return p
+            except Exception as e:
+                last = e
+                print("retry/next:", e, flush=True)
+    sys.exit(f"could not download {name}: {last}")
+
+
+def fetch_media3_jars():
+    """media3 modules are .aar files: take classes.jar out of each one."""
+    out = []
+    for m in MEDIA3_MODULES:
+        jar = os.path.join(TOOLS, f"{m}-{MEDIA3_VER}.jar")
+        if not (os.path.exists(jar) and os.path.getsize(jar) > 1000):
+            aar = os.path.join(TOOLS, f"{m}-{MEDIA3_VER}.aar")
+            fetch_any(os.path.basename(aar), [f"{GMAVEN}/androidx/media3/{m}/{MEDIA3_VER}/{m}-{MEDIA3_VER}.aar"], 1000)
+            with zipfile.ZipFile(aar) as z:
+                open(jar, "wb").write(z.read("classes.jar"))
+        out.append(jar)
+    return out
 
 
 if not JAVA_SRC:
@@ -84,17 +135,39 @@ with zipfile.ZipFile(os.path.join(WORK, "app.jar")) as src, \
             d = d[:6] + b"\x00\x34" + d[8:]
         dst.writestr(i.filename, d)
 
-# 2. javac  (-source 7: no lambdas, so the plain dx converter can make the dex)
+# 2. javac (-source 8: media3 is Java 8 code; D8 below desugars lambdas / interface methods for the phone)
+media3_jars = fetch_media3_jars()
+guava = fetch_any("guava.jar", LIB_JARS["guava.jar"])
+failure = fetch_any("failureaccess.jar", LIB_JARS["failureaccess.jar"])
+r8 = fetch_any("r8.jar", LIB_JARS["r8.jar"], 1_000_000)
+LIBS = media3_jars + [guava, failure]
 cls = os.path.join(WORK, "classes")
 os.makedirs(cls)
-out = run(["javac", "-encoding", "UTF-8", "-nowarn", "-source", "7", "-target", "7",
-           "-bootclasspath", android_jar, "-classpath", os.path.join(WORK, "app52.jar"), "-d", cls] + JAVA_SRC)
+cp = os.pathsep.join([os.path.join(WORK, "app52.jar")] + LIBS)
+out = run(["javac", "-encoding", "UTF-8", "-nowarn", "-source", "8", "-target", "8",
+           "-bootclasspath", android_jar, "-classpath", cp, "-d", cls] + JAVA_SRC)
 nclass = len(glob.glob(os.path.join(cls, "**", "*.class"), recursive=True))
 print(f"compiled {len(JAVA_SRC)} java files -> {nclass} classes")
 run(["jar", "cf", os.path.join(WORK, "new.jar"), "-C", cls, "."])
-run(["bash", os.path.join(d2j_dir, "d2j-jar2dex.sh"), "-f", "-o", os.path.join(WORK, "new.dex"), os.path.join(WORK, "new.jar")])
-new_dex = open(os.path.join(WORK, "new.dex"), "rb").read()
-assert new_dex[:4] == b"dex\n", "new.dex is not a dex file"
+
+def d8(out_dir, inputs, classpath):
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = ["java", "-cp", r8, "com.android.tools.r8.D8", "--release", "--min-api", "24",
+           "--lib", android_jar, "--output", out_dir]
+    for c in classpath:
+        cmd += ["--classpath", c]
+    run(cmd + inputs)
+    names = sorted(os.listdir(out_dir), key=lambda n: (len(n), n))   # classes.dex, classes2.dex, ...
+    return [os.path.join(out_dir, n) for n in names if n.endswith(".dex")]
+
+# our own classes -> one dex (it must come FIRST: it replaces MainActivity / PlaybackService of the old dex)
+new_dex_files = d8(os.path.join(WORK, "d8_new"), [os.path.join(WORK, "new.jar")], LIBS + [os.path.join(WORK, "app52.jar")])
+assert len(new_dex_files) == 1, "our classes should fit in ONE dex file"
+# the libraries (media3 + guava) -> their own dex files (D8 splits them by itself if they exceed 64K methods)
+lib_dex_files = d8(os.path.join(WORK, "d8_libs"), LIBS, [])
+for f in new_dex_files + lib_dex_files:
+    assert open(f, "rb").read(4) == b"dex\n", f + " is not a dex file"
+print("dex: ours", [os.path.getsize(f) for f in new_dex_files], " libs", [os.path.getsize(f) for f in lib_dex_files])
 
 # 3. manifest: text edit through apktool, then take ONLY the binary manifest of the rebuild
 dec = os.path.join(WORK, "dec")
@@ -142,8 +215,12 @@ with zipfile.ZipFile(APK_IN) as zin, zipfile.ZipFile(tmp, "w") as zout:
         if info.filename == "AndroidManifest.xml":
             put(info, new_manifest)
         elif info.filename == "classes.dex":
-            put(info, new_dex)
-            i2 = zipfile.ZipInfo("classes2.dex"); i2.compress_type = info.compress_type; i2.external_attr = info.external_attr
+            put(info, open(new_dex_files[0], "rb").read())
+            nxt = 2
+            for f in lib_dex_files:   # media3 + guava
+                zi = zipfile.ZipInfo(f"classes{nxt}.dex"); zi.compress_type = info.compress_type; zi.external_attr = info.external_attr
+                put(zi, open(f, "rb").read()); nxt += 1
+            i2 = zipfile.ZipInfo(f"classes{nxt}.dex"); i2.compress_type = info.compress_type; i2.external_attr = info.external_attr
             put(i2, data)
         else:
             put(info, data)
