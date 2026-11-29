@@ -131,6 +131,71 @@ public final class MainActivity extends AppCompatActivity {
             }
         }
 
+        /* ───── v27: native ExoPlayer (see PlaybackService). Only the app's own server may be streamed. ───── */
+        private static boolean okUrl(String u) {
+            return u != null && u.startsWith("https://musicbot.legacycloud.fun/");
+        }
+
+        private static Context pctx() {
+            return MainActivity.sApp != null ? MainActivity.sApp : MainActivity.sAct;
+        }
+
+        @JavascriptInterface
+        public boolean plOk() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void plLoad(String url, double startMs, boolean adopt) {
+            if (okUrl(url)) {
+                PlaybackService.pl(pctx(), adopt ? "adopt" : "load", url, startMs);
+            }
+        }
+
+        @JavascriptInterface
+        public void plNext(String url) {
+            if (url == null || url.length() == 0) {
+                PlaybackService.pl(pctx(), "next", "", 0);
+            } else if (okUrl(url)) {
+                PlaybackService.pl(pctx(), "next", url, 0);
+            }
+        }
+
+        @JavascriptInterface
+        public void plPlay() {
+            PlaybackService.pl(pctx(), "play", "", 0);
+        }
+
+        @JavascriptInterface
+        public void plPause() {
+            PlaybackService.pl(pctx(), "pause", "", 0);
+        }
+
+        @JavascriptInterface
+        public void plSeek(double ms) {
+            PlaybackService.pl(pctx(), "seek", "", ms);
+        }
+
+        @JavascriptInterface
+        public void plVol(double v) {
+            PlaybackService.pl(pctx(), "vol", "", v);
+        }
+
+        @JavascriptInterface
+        public void plRate(double r) {
+            PlaybackService.pl(pctx(), "rate", "", r);
+        }
+
+        @JavascriptInterface
+        public void plStop() {
+            PlaybackService.pl(pctx(), "stop", "", 0);
+        }
+
+        @JavascriptInterface
+        public String plPoll() {
+            return PlaybackService.poll();
+        }
+
         @JavascriptInterface
         public void update(final String str, final String str2) {
             final MainActivity mainActivity;
@@ -615,7 +680,7 @@ public final class MainActivity extends AppCompatActivity {
         /* v26 FIX: swiping the app from Recents destroyed the WebView and stopped the service, so
            the music died. If a song is playing the WebView is kept alive (detached, not destroyed)
            and the service keeps running - the song continues, exactly like Spotify / YouTube Music. */
-        boolean keepMusic = PlaybackService.isPlaying();
+        boolean keepMusic = PlaybackService.KEEP_AFTER_SWIPE && PlaybackService.isPlaying();   // v27: swiped away = music stops
         if (isFinishing && !keepMusic) {
             Log.i(TAG, "Activity is finishing - stopping playback");
             try {
