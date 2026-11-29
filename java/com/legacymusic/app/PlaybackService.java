@@ -293,7 +293,7 @@ public final class PlaybackService extends Service {
                 .setReadTimeoutMs(20000)
                 .setAllowCrossProtocolRedirects(true);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(30000, 90000, 1200, 3000)   // a big buffer ahead = a game can take the CPU for a while and the song still plays
+                .setBufferDurationsMs(30000, 90000, 500, 2000)   // a big buffer ahead = a game can take the CPU for a while and the song still plays
                 .build();
         AudioAttributes attrs = new AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -429,8 +429,9 @@ public final class PlaybackService extends Service {
         player.prepare();
     }
 
-    /** Queues ONE song after the current one ("" = nothing). ExoPlayer buffers it and starts it gaplessly, even when the page cannot run. */
-    private void plNext(String url) {
+    /** Queues the next songs (urls joined by \n, at most 6) after the current one. ExoPlayer buffers them one after the other and starts each
+     *  gaplessly, even when the page is asleep / throttled in the background. Items that are already queued in the same order are kept. */
+    private void plNext(String joined) {
         if (player == null) {
             return;
         }
@@ -439,14 +440,29 @@ public final class PlaybackService extends Service {
         if (count == 0 || cur < 0) {
             return;
         }
-        if (url.length() > 0 && count == cur + 2 && url.equals(player.getMediaItemAt(cur + 1).mediaId)) {
-            return;   // already queued
+        ArrayList<String> want = new ArrayList<String>();
+        if (joined != null && joined.length() > 0) {
+            String[] parts = joined.split("\n");
+            for (int i = 0; i < parts.length && want.size() < 6; i++) {
+                if (parts[i].length() > 0) {
+                    want.add(parts[i]);
+                }
+            }
         }
-        if (cur + 1 < count) {
-            player.removeMediaItems(cur + 1, count);
+        String curId = player.getMediaItemAt(cur).mediaId;
+        int keep = 0;
+        while (keep < want.size() && cur + 1 + keep < count && want.get(keep).equals(player.getMediaItemAt(cur + 1 + keep).mediaId)) {
+            keep++;
         }
-        if (url.length() > 0 && !url.equals(player.getMediaItemAt(cur).mediaId)) {
-            player.addMediaItem(new MediaItem.Builder().setUri(url).setMediaId(url).build());
+        int from = cur + 1 + keep;
+        if (from < count) {
+            player.removeMediaItems(from, count);
+        }
+        for (int i = keep; i < want.size(); i++) {
+            String u = want.get(i);
+            if (!u.equals(curId)) {
+                player.addMediaItem(new MediaItem.Builder().setUri(u).setMediaId(u).build());
+            }
         }
     }
 
