@@ -31,6 +31,17 @@ import kotlin.Metadata;
 import kotlin.jvm.internal.DefaultConstructorMarker;
 import kotlin.jvm.internal.Intrinsics;
 import org.json.JSONObject;
+import android.os.SystemClock;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import java.util.ArrayList;
 
 /* JADX WARN: Classes with same name are omitted:
   /workspace/apk_extract/classes2.dex
@@ -110,6 +121,466 @@ public final class PlaybackService extends Service {
         }
     }
 
+
+    /* ===================================================================================================
+       v27: NATIVE PLAYER (ExoPlayer / androidx.media3)
+       The song is played HERE, inside this foreground service, not by the WebView's <audio> element.
+       Why: while a game (BGMI ...) is in front the WebView renderer is starved of CPU / RAM, so its audio
+       stuttered and stopped. ExoPlayer lives in the app process with the foreground service, has its own
+       network + decoder threads and a big buffer, so the song keeps playing smoothly.
+       The page (app.js) only sends commands through the LMNative bridge (pl*) and polls plPoll().
+       Everything touching `player` runs on the MAIN thread; plPoll() only reads a cached snapshot.
+       =================================================================================================== */
+    /** false = swiping the app away from Recents STOPS the music (what the user asked for). true = keep playing (Spotify style). */
+    public static final boolean KEEP_AFTER_SWIPE = false;
+    private static final Handler sMain = new Handler(Looper.getMainLooper());
+    private static final ArrayList<Object[]> sPend = new ArrayList<Object[]>();
+    private static volatile float sVol = 1.0f;
+    private static volatile float sRate = 1.0f;
+    private static final String EMPTY_SNAP = "{\"s\":1,\"pw\":0,\"p\":0,\"d\":-1,\"b\":0,\"u\":\"\",\"nx\":\"\",\"er\":\"\"";
+    private ExoPlayer player;
+    private android.media.audiofx.BassBoost bass;
+    private boolean ready = false;
+    private boolean metaSent = false;
+    private boolean kickPending = false;
+    private String plErr = "";
+    private long lastSessionPush = 0;
+    private volatile long snapTs = 0;
+    private volatile String snapBase = EMPTY_SNAP;
+    private final ArrayList<String> evs = new ArrayList<String>();
+    private final Runnable plTick = new Runnable() {
+        @Override
+        public void run() {
+            plTickRun();
+        }
+    };
+
+    /** Called from the bridge (any thread). Starts the service for a first "load"/"play"; other commands are dropped if nothing runs. */
+    public static void pl(final Context ctx, final String op, final String a, final double n) {
+        if (ctx == null || op == null) {
+            return;
+        }
+        if ("vol".equals(op)) {
+            sVol = (float) Math.max(0.0, Math.min(1.0, n));
+        } else if ("rate".equals(op)) {
+            sRate = (float) (n > 0 ? n : 1.0);
+        }
+        sMain.post(new Runnable() {
+            @Override
+            public void run() {
+                PlaybackService s = sInst;
+                if (s != null && s.ready) {
+                    s.handlePl(op, a, n);
+                    return;
+                }
+                if (!"load".equals(op) && !"adopt".equals(op) && !"play".equals(op)) {
+                    return;   // nothing is running, so there is nothing to pause / seek / stop
+                }
+                synchronized (sPend) {
+                    if (sPend.size() < 64) {
+                        sPend.add(new Object[]{op, a, Double.valueOf(n)});
+                    }
+                }
+                try {
+                    ContextCompat.startForegroundService(ctx, new Intent(ctx, (Class<?>) PlaybackService.class).putExtra("boot", true));
+                } catch (Throwable e) {
+                    Log.w(TAG, "boot of the player service failed", e);
+                }
+            }
+        });
+    }
+
+    /** The page polls this (synchronous, cheap): the last snapshot of the player + the events since the last poll. */
+    public static String poll() {
+        PlaybackService s = sInst;
+        if (s == null) {
+            return "{\"s\":0}";
+        }
+        return s.pollImpl();
+    }
+
+    private String pollImpl() {
+        StringBuilder sb = new StringBuilder(snapBase);
+        sb.append(",\"t\":").append(Math.max(0L, SystemClock.elapsedRealtime() - snapTs));
+        sb.append(",\"ev\":[");
+        synchronized (evs) {
+            for (int i = 0; i < evs.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append('"').append(evs.get(i)).append('"');
+            }
+            evs.clear();
+            kickPending = false;
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    private void drainPending() {
+        ArrayList<Object[]> copy;
+        synchronized (sPend) {
+            copy = new ArrayList<Object[]>(sPend);
+            sPend.clear();
+        }
+        ready = true;
+        for (int i = 0; i < copy.size(); i++) {
+            Object[] c = copy.get(i);
+            handlePl((String) c[0], (String) c[1], ((Double) c[2]).doubleValue());
+        }
+    }
+
+    private void addEv(String e) {
+        synchronized (evs) {
+            if (evs.size() > 0 && evs.get(evs.size() - 1).equals(e)) {
+                return;
+            }
+            if (evs.size() >= 30) {
+                evs.remove(0);
+            }
+            evs.add(e);
+        }
+    }
+
+    private void handlePl(String op, String a, double n) {
+        try {
+            if ("load".equals(op) || "adopt".equals(op)) {
+                plLoad(a == null ? "" : a, (long) n, "adopt".equals(op));
+            } else if ("play".equals(op)) {
+                if (player != null) {
+                    if (player.getPlaybackState() == Player.STATE_IDLE && player.getMediaItemCount() > 0) {
+                        player.prepare();
+                    }
+                    if (player.getPlaybackState() == Player.STATE_ENDED) {
+                        player.seekTo(0L);
+                    }
+                    player.setPlayWhenReady(true);
+                }
+            } else if ("pause".equals(op)) {
+                if (player != null) {
+                    player.setPlayWhenReady(false);
+                }
+            } else if ("seek".equals(op)) {
+                if (player != null) {
+                    player.seekTo((long) Math.max(0.0, n));
+                }
+            } else if ("vol".equals(op)) {
+                if (player != null) {
+                    player.setVolume(sVol);
+                }
+            } else if ("rate".equals(op)) {
+                if (player != null) {
+                    player.setPlaybackSpeed(sRate);
+                }
+            } else if ("next".equals(op)) {
+                plNext(a == null ? "" : a);
+            } else if ("stop".equals(op)) {
+                plStop();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "player command " + op + " failed", t);
+        }
+        plSnap();
+    }
+
+    private void ensurePlayer() {
+        if (player != null) {
+            return;
+        }
+        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
+                .setUserAgent("LegacyMusicApp")
+                .setConnectTimeoutMs(12000)
+                .setReadTimeoutMs(20000)
+                .setAllowCrossProtocolRedirects(true);
+        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(30000, 90000, 1200, 3000)   // a big buffer ahead = a game can take the CPU for a while and the song still plays
+                .build();
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .build();
+        player = new ExoPlayer.Builder(this)
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(http))
+                .setLoadControl(loadControl)
+                .setAudioAttributes(attrs, true)
+                .setHandleAudioBecomingNoisy(true)
+                .setWakeMode(C.WAKE_MODE_NETWORK)
+                .build();
+        player.setVolume(sVol);
+        player.setPlaybackSpeed(sRate);
+        player.addListener(new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int state) {
+                plOnState(state);
+            }
+
+            @Override
+            public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+                addEv(playWhenReady ? "play" : "pause");
+                plSnap();
+            }
+
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                if (isPlaying) {
+                    addEv("playing");
+                }
+                plSnap();
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                String m = error == null ? "error" : (error.getErrorCodeName() + ": " + error.getMessage());
+                plErr = m == null ? "error" : m;
+                addEv("error");
+                plSnap();
+            }
+
+            @Override
+            public void onMediaItemTransition(MediaItem item, int reason) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    metaSent = true;
+                    addEv("advanced");   // the next song (queued by plNext) started by itself, even if the page is asleep
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            plTrim();
+                            plSnap();
+                        }
+                    });
+                }
+            }
+
+            @Override
+            public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    addEv("seeked");
+                }
+            }
+        });
+        try {   // slight bass boost for everyone (the old WebView sound chain is not used any more)
+            bass = new android.media.audiofx.BassBoost(0, player.getAudioSessionId());
+            bass.setStrength((short) 250);
+            bass.setEnabled(true);
+        } catch (Throwable t) {
+            Log.w(TAG, "bass boost not available", t);
+            bass = null;
+        }
+        main.removeCallbacks(plTick);
+        main.postDelayed(plTick, 400);
+        Log.i(TAG, "ExoPlayer created");
+    }
+
+    private void plOnState(int state) {
+        if (player == null) {
+            return;
+        }
+        if (state == Player.STATE_READY) {
+            if (!metaSent) {
+                metaSent = true;
+                addEv("loadedmetadata");
+            }
+            if (player.getPlayWhenReady()) {
+                addEv("playing");
+            }
+        } else if (state == Player.STATE_BUFFERING) {
+            if (player.getPlayWhenReady() && metaSent) {
+                addEv("waiting");
+            }
+        } else if (state == Player.STATE_ENDED) {
+            addEv("ended");
+        }
+        plSnap();
+    }
+
+    /** Opens a song. adopt = "use it if it is already the song that plays" (the page hands over after an automatic song change). */
+    private void plLoad(String url, long startMs, boolean adopt) {
+        if (url.length() == 0) {
+            plStop();
+            return;
+        }
+        ensurePlayer();
+        plErr = "";
+        int count = player.getMediaItemCount();
+        int cur = Math.max(0, player.getCurrentMediaItemIndex());
+        int at = -1;
+        for (int i = cur; i < count; i++) {
+            if (url.equals(player.getMediaItemAt(i).mediaId)) {
+                at = i;
+                break;
+            }
+        }
+        long start = startMs > 0 ? startMs : 0L;
+        if (at >= 0 && at == cur && adopt) {
+            return;   // already playing exactly this song
+        }
+        if (at > cur) {   // the song that was queued as "next" is already buffered: jump straight to it (no gap, no second download)
+            player.seekTo(at, start);
+            plTrim();
+            addEv("loadedmetadata");
+            if (player.getPlaybackState() == Player.STATE_IDLE) {
+                player.prepare();
+            }
+            return;
+        }
+        MediaItem item = new MediaItem.Builder().setUri(url).setMediaId(url).build();
+        metaSent = false;
+        player.setMediaItem(item, start);
+        player.prepare();
+    }
+
+    /** Queues ONE song after the current one ("" = nothing). ExoPlayer buffers it and starts it gaplessly, even when the page cannot run. */
+    private void plNext(String url) {
+        if (player == null) {
+            return;
+        }
+        int cur = player.getCurrentMediaItemIndex();
+        int count = player.getMediaItemCount();
+        if (count == 0 || cur < 0) {
+            return;
+        }
+        if (url.length() > 0 && count == cur + 2 && url.equals(player.getMediaItemAt(cur + 1).mediaId)) {
+            return;   // already queued
+        }
+        if (cur + 1 < count) {
+            player.removeMediaItems(cur + 1, count);
+        }
+        if (url.length() > 0 && !url.equals(player.getMediaItemAt(cur).mediaId)) {
+            player.addMediaItem(new MediaItem.Builder().setUri(url).setMediaId(url).build());
+        }
+    }
+
+    private void plTrim() {
+        try {
+            if (player == null) {
+                return;
+            }
+            while (player.getCurrentMediaItemIndex() > 0) {
+                player.removeMediaItem(0);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "trim", t);
+        }
+    }
+
+    private void plStop() {
+        if (player == null) {
+            return;
+        }
+        try {
+            player.stop();
+            player.clearMediaItems();
+        } catch (Throwable t) {
+            Log.w(TAG, "stop", t);
+        }
+        metaSent = false;
+    }
+
+    private void plRelease() {
+        main.removeCallbacks(plTick);
+        try {
+            if (bass != null) {
+                bass.release();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "bass release", t);
+        }
+        bass = null;
+        try {
+            if (player != null) {
+                player.release();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "player release", t);
+        }
+        player = null;
+        snapBase = EMPTY_SNAP;
+        synchronized (evs) {
+            evs.clear();
+            kickPending = false;
+        }
+    }
+
+    private boolean plPlayingNow() {
+        if (player == null) {
+            return false;
+        }
+        int st = player.getPlaybackState();
+        return player.getPlayWhenReady() && st != Player.STATE_ENDED && st != Player.STATE_IDLE;
+    }
+
+    /** Rebuilds the cached snapshot (main thread) and wakes the page when there are new events. */
+    private void plSnap() {
+        boolean wake = false;
+        try {
+            if (player == null) {
+                snapBase = EMPTY_SNAP;
+            } else {
+                int st = player.getPlaybackState();
+                long pos = Math.max(0L, player.getCurrentPosition());
+                long dur = player.getDuration();
+                if (dur < 0) {
+                    dur = -1;
+                }
+                long buf = Math.max(0L, player.getBufferedPosition());
+                MediaItem mi = player.getCurrentMediaItem();
+                String u = mi == null ? "" : mi.mediaId;
+                String nx = "";
+                int cur = player.getCurrentMediaItemIndex();
+                if (cur >= 0 && cur + 1 < player.getMediaItemCount()) {
+                    nx = player.getMediaItemAt(cur + 1).mediaId;
+                }
+                snapBase = "{\"s\":" + st + ",\"pw\":" + (player.getPlayWhenReady() ? 1 : 0) + ",\"p\":" + pos + ",\"d\":" + dur
+                        + ",\"b\":" + buf + ",\"u\":" + JSONObject.quote(u) + ",\"nx\":" + JSONObject.quote(nx)
+                        + ",\"er\":" + JSONObject.quote(plErr);
+                snapTs = SystemClock.elapsedRealtime();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "snapshot", t);
+        }
+        synchronized (evs) {
+            if (!evs.isEmpty() && !kickPending) {
+                kickPending = true;
+                wake = true;
+            }
+        }
+        if (wake) {
+            MainActivity.deliverCmd("auk");   // the page polls plPoll() at once (it also polls by itself every 250 ms / 1 s)
+        }
+    }
+
+    /** Every 400 ms while playing: snapshot + the real position / state for the lock screen and the notification. */
+    private void plTickRun() {
+        main.removeCallbacks(plTick);
+        if (player == null) {
+            return;
+        }
+        plSnap();
+        boolean now = plPlayingNow();
+        long t = SystemClock.elapsedRealtime();
+        try {
+            this.posMs = Math.max(0L, player.getCurrentPosition());
+            long d = player.getDuration();
+            if (d > 0) {
+                this.durMs = d;
+            }
+            if (now != this.playing) {
+                this.playing = now;
+                this.notifKey = "";
+                publishSession();
+                publishNotification();
+                lastSessionPush = t;
+            } else if (t - lastSessionPush > 4000) {
+                publishSession();
+                lastSessionPush = t;
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "tick", e);
+        }
+        main.postDelayed(plTick, now ? 400 : 1500);
+    }
+    /* =============================== end of the native player =============================== */
+
     /* JADX INFO: Access modifiers changed from: private */
     public void applyState(String str, String str2, boolean z, String str3) {
         if (str == null) {
@@ -120,7 +591,7 @@ public final class PlaybackService extends Service {
             str2 = "";
         }
         this.artist = str2;
-        this.playing = z;
+        this.playing = player != null ? plPlayingNow() : z;   // v27: the native player knows better than the page
         if (str3 != null && str3.length() > 1) {
             try {
                 JSONObject jSONObject = new JSONObject(str3);
@@ -160,6 +631,16 @@ public final class PlaybackService extends Service {
                 }
             } catch (Exception e) {
                 Log.w(TAG, "bad nowPlaying json", e);
+            }
+        }
+        if (player != null) {   // v27: real position / length from ExoPlayer, not from the (possibly sleeping) page
+            try {
+                this.posMs = Math.max(0L, player.getCurrentPosition());
+                long dd = player.getDuration();
+                if (dd > 0) {
+                    this.durMs = dd;
+                }
+            } catch (Throwable ignored) {
             }
         }
         publishSession();
@@ -245,16 +726,19 @@ public final class PlaybackService extends Service {
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
                 public void onPause() {
                     PlaybackService.sendCmd(PlaybackService.this, "pause");
+                    PlaybackService.this.handlePl("pause", "", 0);
                 }
 
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
                 public void onPlay() {
                     PlaybackService.sendCmd(PlaybackService.this, "play");
+                    PlaybackService.this.handlePl("play", "", 0);
                 }
 
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
                 public void onSeekTo(long j) {
                     PlaybackService.sendCmd(PlaybackService.this, "seek:" + j);
+                    PlaybackService.this.handlePl("seek", "", (double) j);
                 }
 
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
@@ -590,6 +1074,11 @@ public final class PlaybackService extends Service {
                         return;
                     }
                     MainActivity.deliverCmd(stringExtra);
+                    if ("pause".equals(stringExtra)) {
+                        PlaybackService.this.handlePl("pause", "", 0);
+                    } else if ("play".equals(stringExtra)) {
+                        PlaybackService.this.handlePl("play", "", 0);
+                    }
                 }
             };
             IntentFilter intentFilter = new IntentFilter(ACTION_CMD);
@@ -724,6 +1213,7 @@ public final class PlaybackService extends Service {
     /* JADX INFO: Access modifiers changed from: private */
     public void stopPlayback() {
         this.playing = false;
+        plRelease();
         cancelLive();
         try {
             sendCmd(this, "pause");
@@ -817,6 +1307,7 @@ public final class PlaybackService extends Service {
     @Override // android.app.Service
     public void onDestroy() {
         Log.i(TAG, "service destroyed");
+        plRelease();
         cancelLive();
         try {
             setWake(false);
@@ -859,6 +1350,10 @@ public final class PlaybackService extends Service {
            the WHOLE app with "did not then call Service.startForeground()". Do it first, before anything that can
            return early or throw (ensureForeground never throws). */
         try { ensureForeground(); } catch (Throwable ignored) { }
+        try { drainPending(); } catch (Throwable ignored) { }   // v27: commands that arrived before the service existed
+        if (intent.getBooleanExtra("boot", false)) {
+            return 1;   // started only to own the native player: nothing else to do
+        }
         String stringExtra = intent.getStringExtra("t");
         String stringExtra2 = intent.getStringExtra("a");
         boolean booleanExtra = intent.getBooleanExtra("p", false);
@@ -897,14 +1392,22 @@ public final class PlaybackService extends Service {
 
     @Override // android.app.Service
     public void onTaskRemoved(Intent intent) {
-        /* v26 FIX: swiping the app from Recents used to call stopPlayback() -> it sent a "pause"
-           command to the page, so the music stopped. The user wants the song to continue, so the
-           foreground service, the MediaSession and the wakelock are kept alive here. */
-        Log.i(TAG, "task removed - keeping playback alive");
-        try {
-            setWake(this.playing);
-        } catch (Exception e) {
-            Log.w(TAG, "wake", e);
+        /* v27: swiping the app away from Recents STOPS the music + removes the notification (KEEP_AFTER_SWIPE = false).
+           (v26 kept it playing on purpose; set KEEP_AFTER_SWIPE = true above to get that behaviour back.) */
+        if (!KEEP_AFTER_SWIPE) {
+            Log.i(TAG, "task removed - stopping playback");
+            try {
+                stopPlayback();
+            } catch (Throwable e) {
+                Log.w(TAG, "stop on task removed", e);
+            }
+        } else {
+            Log.i(TAG, "task removed - keeping playback alive");
+            try {
+                setWake(this.playing);
+            } catch (Exception e) {
+                Log.w(TAG, "wake", e);
+            }
         }
         super.onTaskRemoved(intent);
     }
