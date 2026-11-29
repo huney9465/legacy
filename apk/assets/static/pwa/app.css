@@ -772,3 +772,9 @@ html.netbar-on{--nb:calc(28px + var(--sab))}
 .np-sl{will-change:auto!important}
 .card .cv b{backdrop-filter:none!important;background:rgba(0,0,0,.7)!important}
 html.bgd #np-bg,html.bgd #lyv-bg{display:none!important}
+
+/* v27 lighter: smaller blur layers, no endless glow animation, no backdrop blur (a game in front + a busy GPU = lag) */
+#np-bg{filter:blur(24px) saturate(1.2)!important;transform:none!important;inset:0!important}
+#lyv-bg{filter:blur(16px)!important;transform:none!important;inset:0!important}
+body.playing #np-art{animation:none!important}
+.card .cv b{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
