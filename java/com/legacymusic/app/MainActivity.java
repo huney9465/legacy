@@ -394,6 +394,53 @@ public final class MainActivity extends AppCompatActivity {
         sLoaded = false;
     }
 
+    /** v27: the native player has news - the page polls it at once. Never queued: a page that is not loaded just polls by itself later. */
+    public static void kick() {
+        UI.post(new Runnable() {
+            @Override
+            public void run() {
+                WebView webView = MainActivity.sWeb;
+                if (webView == null || !MainActivity.sLoaded) {
+                    return;
+                }
+                try {
+                    webView.evaluateJavascript("window.lmCmd && window.lmCmd('auk')", null);
+                } catch (Exception e) {
+                    Log.w(MainActivity.TAG, "kick", e);
+                }
+            }
+        });
+    }
+
+    /** v27: the app was swiped away: destroy the page that was kept alive without a screen (it must not keep running in the background). */
+    public static void releaseDetachedWeb() {
+        UI.post(new Runnable() {
+            @Override
+            public void run() {
+                if (MainActivity.sAct != null) {
+                    return;   // the app is on screen
+                }
+                WebView webView = MainActivity.sWeb;
+                if (webView == null) {
+                    return;
+                }
+                try {
+                    if (webView.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) webView.getParent()).removeView(webView);
+                    }
+                    webView.destroy();
+                } catch (Throwable e) {
+                    Log.w(MainActivity.TAG, "releaseDetachedWeb", e);
+                }
+                MainActivity.sWeb = null;
+                MainActivity.sLoaded = false;
+                synchronized (MainActivity.sCmdQ) {
+                    MainActivity.sCmdQ.clear();
+                }
+            }
+        });
+    }
+
     public static void deliverCmd(final String str) {
         if (str == null || str.length() == 0) {
             return;
@@ -680,7 +727,7 @@ public final class MainActivity extends AppCompatActivity {
         /* v26 FIX: swiping the app from Recents destroyed the WebView and stopped the service, so
            the music died. If a song is playing the WebView is kept alive (detached, not destroyed)
            and the service keeps running - the song continues, exactly like Spotify / YouTube Music. */
-        boolean keepMusic = PlaybackService.KEEP_AFTER_SWIPE && PlaybackService.isPlaying();   // v27: swiped away = music stops
+        boolean keepMusic = PlaybackService.isPlaying();   // (back button / home: the song goes on. Swiping the app away is handled by PlaybackService.onTaskRemoved)
         if (isFinishing && !keepMusic) {
             Log.i(TAG, "Activity is finishing - stopping playback");
             try {
