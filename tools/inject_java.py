@@ -138,7 +138,7 @@ with zipfile.ZipFile(os.path.join(WORK, "app.jar")) as src, \
 # 2. javac (-source 8: media3 is Java 8 code; D8 below desugars lambdas / interface methods for the phone)
 media3_jars = fetch_media3_jars()
 guava = fetch_any("guava.jar", LIB_JARS["guava.jar"])
-failure = fetch_any("failureaccess.jar", LIB_JARS["failureaccess.jar"])
+failure = fetch_any("failureaccess.jar", LIB_JARS["failureaccess.jar"], 1000)   # this jar is tiny (~5 KB)
 r8 = fetch_any("r8.jar", LIB_JARS["r8.jar"], 1_000_000)
 LIBS = media3_jars + [guava, failure]
 cls = os.path.join(WORK, "classes")
