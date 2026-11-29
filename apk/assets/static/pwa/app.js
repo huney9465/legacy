@@ -91,6 +91,10 @@ class NativeAudio {
     let j; try { j = JSON.parse(bridge.plPoll()) } catch (e) { return }
     if (!j || !j.s) return;                                     // service not running: nothing to read
     if (this._lazy || !this._src) return;                       // a restored song that was never started: ignore the player
+    if (!j.u) {                                                 // nothing loaded in the native player (still starting, or the service was stopped)
+      if (!this._paused && Date.now() - this._cmdTs > 8000) { this._paused = true; this._emit('pause') }
+      return;
+    }
     const now = performance.now(), fresh = Date.now() - this._cmdTs > 700;
     this._s = j.s; this._p = j.p; this._tAt = now - (j.t || 0); this._b = j.b || 0; this._nx = j.nx || '';
     this._d = j.d > 0 ? j.d / 1000 : NaN;
@@ -147,7 +151,7 @@ class NativeAudio {
     u = String(u || ''); this._ended = false; this._err = null; this._cmdTs = Date.now(); this._loadTs = Date.now();
     if (!u) { this.removeAttribute('src'); return }
     this._src = u;
-    if (/^(blob:|data:)/i.test(u)) {                             // a downloaded song: the real <audio> element plays it
+    if (/^(blob:|data:)/i.test(u) || u.indexOf(NAT + '/') !== 0) {   // a downloaded song (or a URL the native player may not open): the real <audio> element plays it
       try { bridge.plPause(); bridge.plStop(); bridge.plNext('') } catch (e) {}
       this._mode = 'd'; this._lazy = false;
       try { this.el.preload = this.preload; this.el.volume = this._vol; this.el.src = u } catch (e) {}
@@ -162,6 +166,7 @@ class NativeAudio {
     }
     this._lazy = false;
     const adopt = this._adopt && u === this._u; this._adopt = false;
+    try { bridge.plPoll() } catch (e) {}                         // throw away old events (e.g. the end of the song before)
     this._nativeLoad(u, 0, adopt);
   }
   _nativeLoad(u, startMs, adopt) {
