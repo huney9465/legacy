@@ -545,7 +545,7 @@ public final class PlaybackService extends Service {
             }
         }
         if (wake) {
-            MainActivity.deliverCmd("auk");   // the page polls plPoll() at once (it also polls by itself every 250 ms / 1 s)
+            MainActivity.kick();   // the page polls plPoll() at once (it also polls by itself every 250 ms / 1 s)
         }
     }
 
@@ -726,19 +726,16 @@ public final class PlaybackService extends Service {
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
                 public void onPause() {
                     PlaybackService.sendCmd(PlaybackService.this, "pause");
-                    PlaybackService.this.handlePl("pause", "", 0);
                 }
 
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
                 public void onPlay() {
                     PlaybackService.sendCmd(PlaybackService.this, "play");
-                    PlaybackService.this.handlePl("play", "", 0);
                 }
 
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
                 public void onSeekTo(long j) {
                     PlaybackService.sendCmd(PlaybackService.this, "seek:" + j);
-                    PlaybackService.this.handlePl("seek", "", (double) j);
                 }
 
                 @Override // android.support.v4.media.session.MediaSessionCompat.Callback
@@ -1400,6 +1397,11 @@ public final class PlaybackService extends Service {
                 stopPlayback();
             } catch (Throwable e) {
                 Log.w(TAG, "stop on task removed", e);
+            }
+            try {
+                MainActivity.releaseDetachedWeb();   // no page left running in the background
+            } catch (Throwable e) {
+                Log.w(TAG, "release web", e);
             }
         } else {
             Log.i(TAG, "task removed - keeping playback alive");
