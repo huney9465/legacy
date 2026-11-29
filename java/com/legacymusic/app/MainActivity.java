@@ -156,9 +156,19 @@ public final class MainActivity extends AppCompatActivity {
         public void plNext(String url) {
             if (url == null || url.length() == 0) {
                 PlaybackService.pl(pctx(), "next", "", 0);
-            } else if (okUrl(url)) {
-                PlaybackService.pl(pctx(), "next", url, 0);
+                return;
             }
+            String[] parts = url.split("\n");   // several songs, one url per line
+            StringBuilder ok = new StringBuilder();
+            for (int i = 0; i < parts.length && i < 6; i++) {
+                if (okUrl(parts[i])) {
+                    if (ok.length() > 0) {
+                        ok.append('\n');
+                    }
+                    ok.append(parts[i]);
+                }
+            }
+            PlaybackService.pl(pctx(), "next", ok.toString(), 0);
         }
 
         @JavascriptInterface
