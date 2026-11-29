@@ -56,7 +56,165 @@ let TOK = '', MT = '';
 const bootDone = () => { try { document.documentElement.classList.remove('lm-boot') } catch (e) {} };
 setTimeout(bootDone, 8000);   // safety net: never leave the shell hidden
 const U = p => (NAT && String(p).startsWith('/')) ? NAT + p : p;
-const $ = (s, r = document) => r.querySelector(s), au = $('#au'), view = $('#view');
+/* ───────── v27: NATIVE AUDIO (ExoPlayer) ─────────────────────────────────────────────────────────────────
+   Inside the APK the song is NOT played by the WebView's <audio> any more. It is played by ExoPlayer in the Android
+   foreground service (PlaybackService.java). While a game (BGMI ...) is in front the WebView renderer is starved of
+   CPU / RAM, so <audio> stuttered and stopped; the native player has its own threads and a 90 s buffer, so it does not.
+   NativeAudio below looks like an <audio> element (play / pause / currentTime / duration / events ...), so the whole
+   rest of this file works unchanged. It sends commands through LMNative.pl* and polls LMNative.plPoll() (a cheap,
+   synchronous read of a cached snapshot). Downloaded songs (blob: URLs) still use the real <audio> element.
+   On the website / PWA / an old APK without the native player this is skipped and the normal <audio> is used. */
+class NativeAudio {
+  constructor(el) {
+    this.el = el; this._L = {}; this._mode = 'n';
+    this._src = ''; this._err = null; this._ended = false; this._adopt = false; this._lazy = false; this._lazyStart = 0;
+    this._paused = true; this._vol = 1; this._rate = 1; this._cmdTs = 0; this._loadTs = 0; this._nextUrl = '';
+    this._s = 0; this._pw = 0; this._p = 0; this._tAt = 0; this._d = NaN; this._b = 0; this._u = ''; this._evSeen = 0;
+    this.preload = 'auto'; this.crossOrigin = null; this.defaultPlaybackRate = 1;
+    ['ended', 'error', 'loadedmetadata', 'pause', 'play', 'playing', 'seeked', 'timeupdate', 'waiting'].forEach(t => {
+      try { el.addEventListener(t, () => { if (this._mode === 'd') this._emit(t) }) } catch (e) {}
+    });
+    const loop = () => { try { this._poll() } catch (e) {} setTimeout(loop, document.hidden ? 1000 : 250) };
+    setTimeout(loop, 300);
+  }
+  /* ── events ── */
+  addEventListener(t, fn, o) { (this._L[t] = this._L[t] || []).push([fn, !!(o && o.once)]) }
+  removeEventListener(t, fn) { const a = this._L[t]; if (a) this._L[t] = a.filter(x => x[0] !== fn) }
+  _emit(t) {
+    const a = this._L[t]; if (!a || !a.length) return;
+    const ev = { type: t, target: this };
+    a.slice().forEach(x => { if (x[1]) this.removeEventListener(t, x[0]); try { x[0].call(this, ev) } catch (e) {} });
+  }
+  /* ── polling the native player ── */
+  _poll(force) {
+    if (this._mode !== 'n') return;
+    let j; try { j = JSON.parse(bridge.plPoll()) } catch (e) { return }
+    if (!j || !j.s) return;                                     // service not running: nothing to read
+    if (this._lazy || !this._src) return;                       // a restored song that was never started: ignore the player
+    const now = performance.now(), fresh = Date.now() - this._cmdTs > 700;
+    this._s = j.s; this._p = j.p; this._tAt = now - (j.t || 0); this._b = j.b || 0; this._nx = j.nx || '';
+    this._d = j.d > 0 ? j.d / 1000 : NaN;
+    if (j.u) this._u = j.u;
+    const pw = !!j.pw;
+    for (const e of (j.ev || [])) {
+      if (e === 'advanced') { this._ended = true; this._adopt = true; this._emit('ended') }   // the next song started by itself: the page hands over
+      else if (e === 'ended') { this._ended = true; this._emit('ended') }
+      else if (e === 'error') { this._err = { code: 4, message: j.er || 'native error' }; this._emit('error') }
+      else if (e === 'loadedmetadata' || e === 'seeked' || e === 'waiting') this._emit(e);
+      else if (e === 'playing' && !this._paused) this._emit('playing');
+    }
+    if (fresh && pw === this._paused) { this._paused = !pw; this._emit(pw ? 'play' : 'pause') }   // paused / resumed from outside (audio focus, lock screen, headset)
+    if (!this._paused && this._s === 3) this._emit('timeupdate');
+  }
+  /* ── the <audio> surface that app.js uses ── */
+  get paused() { return this._mode === 'd' ? this.el.paused : this._paused }
+  get ended() { return this._mode === 'd' ? this.el.ended : (this._ended || this._s === 4) }
+  get error() { return this._mode === 'd' ? this.el.error : this._err }
+  get duration() { return this._mode === 'd' ? this.el.duration : this._d }
+  get readyState() { if (this._mode === 'd') return this.el.readyState; return this._s === 3 || this._s === 4 ? 4 : (this._d > 0 ? 1 : 0) }
+  get buffered() {
+    if (this._mode === 'd') return this.el.buffered;
+    const e = this._b / 1000, ok = e > 0;
+    return { length: ok ? 1 : 0, start: () => 0, end: () => e };
+  }
+  get currentTime() {
+    if (this._mode === 'd') return this.el.currentTime;
+    if (this._lazy) return this._lazyStart / 1000;
+    let p = this._p;
+    if (!this._paused && this._s === 3) p += (performance.now() - this._tAt) * this._rate;
+    const d = this._d * 1000; if (d > 0 && p > d) p = d;
+    return Math.max(0, p) / 1000;
+  }
+  set currentTime(v) {
+    v = +v; if (!isFinite(v) || v < 0) v = 0;
+    if (this._mode === 'd') { try { this.el.currentTime = v } catch (e) {} return }
+    this._ended = false; this._cmdTs = Date.now();
+    if (this._lazy) { this._lazyStart = v * 1000; return }
+    this._p = v * 1000; this._tAt = performance.now();
+    try { bridge.plSeek(v * 1000) } catch (e) {}
+  }
+  get volume() { return this._vol }
+  set volume(v) {
+    v = Math.max(0, Math.min(1, +v || 0));
+    if (Math.abs(v - this._vol) < .004 && v !== 0 && v !== 1) return;
+    this._vol = v; try { this.el.volume = v } catch (e) {}
+    try { bridge.plVol(v) } catch (e) {}
+  }
+  get playbackRate() { return this._rate }
+  set playbackRate(r) { r = +r > 0 ? +r : 1; this._rate = r; try { this.el.playbackRate = r } catch (e) {} try { bridge.plRate(r) } catch (e) {} }
+  get src() { return this._src }
+  set src(u) {
+    u = String(u || ''); this._ended = false; this._err = null; this._cmdTs = Date.now(); this._loadTs = Date.now();
+    if (!u) { this.removeAttribute('src'); return }
+    this._src = u;
+    if (/^(blob:|data:)/i.test(u)) {                             // a downloaded song: the real <audio> element plays it
+      try { bridge.plPause(); bridge.plStop(); bridge.plNext('') } catch (e) {}
+      this._mode = 'd'; this._lazy = false;
+      try { this.el.preload = this.preload; this.el.volume = this._vol; this.el.src = u } catch (e) {}
+      return;
+    }
+    if (this._mode === 'd') { this._mode = 'n'; try { this.el.pause(); this.el.removeAttribute('src'); this.el.load() } catch (e) {} }
+    this._p = 0; this._tAt = performance.now(); this._d = NaN; this._b = 0; this._s = 2;
+    if (this.preload === 'metadata') {                           // restored last song, not started yet: do not wake the service, load it on the first play()
+      this._lazy = true; this._lazyStart = 0; this._u = '';
+      setTimeout(() => this._emit('loadedmetadata'), 0);
+      return;
+    }
+    this._lazy = false;
+    const adopt = this._adopt && u === this._u; this._adopt = false;
+    this._nativeLoad(u, 0, adopt);
+  }
+  _nativeLoad(u, startMs, adopt) {
+    try {
+      bridge.plLoad(u, startMs || 0, !!adopt);
+      if (this._nextUrl === u) this._nextUrl = '';
+      else if (this._nextUrl) bridge.plNext(this._nextUrl);      // a load replaces the queue: queue the next song again
+    } catch (e) {}
+  }
+  _next(u) {                                                     // the hidden "preload" element: the next song goes into the native queue
+    u = String(u || ''); if (u && u.indexOf(NAT + '/') !== 0) u = '';
+    this._nextUrl = u;
+    if (this._mode === 'n' && !this._lazy && this._src) { try { bridge.plNext(u) } catch (e) {} }
+  }
+  getAttribute(n) { if (n === 'src') return this._src || null; if (n === 'crossorigin') return this.crossOrigin; return null }
+  removeAttribute(n) {
+    if (n === 'crossorigin') { this.crossOrigin = null; return }
+    if (n !== 'src') return;
+    this._src = ''; this._err = null; this._lazy = false; this._ended = false;
+    if (this._mode === 'd') { try { this.el.removeAttribute('src'); this.el.load() } catch (e) {} }
+    else { try { bridge.plStop() } catch (e) {} }
+  }
+  load() {
+    if (this._mode === 'd') { try { this.el.load() } catch (e) {} return }
+    if (!this._src || this._lazy || Date.now() - this._loadTs < 120) return;   // `au.src = x; au.load()` is one reload, not two
+    this._loadTs = Date.now(); this._ended = false; this._err = null;
+    this._nativeLoad(this._src, 0, false);
+  }
+  play() {
+    if (this._mode === 'd') return this.el.play();
+    if (!this._src) return Promise.resolve();
+    this._ended = false; this._cmdTs = Date.now();
+    try {
+      if (this._lazy) { this._lazy = false; this._nativeLoad(this._src, this._lazyStart, false); this._lazyStart = 0 }
+      bridge.plPlay();
+    } catch (e) {}
+    if (this._paused) { this._paused = false; this._tAt = performance.now(); this._emit('play') }
+    return Promise.resolve();
+  }
+  pause() {
+    if (this._mode === 'd') { this.el.pause(); return }
+    this._cmdTs = Date.now();
+    try { bridge.plPause() } catch (e) {}
+    if (!this._paused) { this._paused = true; this._emit('pause') }
+  }
+}
+function makeAu(el) {
+  let ok = false;
+  try { ok = !!(NAT && bridge && bridge.plOk && bridge.plLoad && bridge.plPoll && bridge.plOk()) } catch (e) {}
+  return ok ? new NativeAudio(el) : el;
+}
+const $ = (s, r = document) => r.querySelector(s), au = makeAu($('#au')), view = $('#view');
+const NATAU = au instanceof NativeAudio;   // v27: true inside the APK with the native player
 const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[c]));
 const store = { get(k) { try { return localStorage.getItem(k) } catch (e) { return null } }, set(k, v) { try { localStorage.setItem(k, v) } catch (e) {} } };
 const jget = (k, d) => { try { return JSON.parse(store.get(k)) ?? d } catch (e) { return d } };
@@ -511,7 +669,7 @@ let HOLD_T = 0, PRE_EARLY = 0;   // v25.5: HOLD_T = a next / previous was presse
 const holdUi = () => !!HOLD_T && Date.now() - HOLD_T < 2500;
 function holdStart() { HOLD_T = Date.now(); setTimeout(() => { if (HOLD_T && Date.now() - HOLD_T >= 2500) { HOLD_T = 0; try { ui() } catch (e) {} } }, 2600) }
 const PRE_AT = 4;   // (v25.8: only used as the last-moment limit; the next song now starts earlier and slowly: preAt())
-const preAt = () => { try { return adp().slow ? 14 : 5.5 } catch (e) { return 5.5 } };   // v25.9: starts only ~10 s before the end (25 s on a slow net), ONE slow request   // seconds before the end when the next song starts coming in (one request, read slowly)   // v25.4: the NEXT song starts downloading when this many seconds of the current song are left
+const preAt = () => { if (NATAU) { try { return adp().slow ? 40 : 25 } catch (e) { return 25 } } try { return adp().slow ? 14 : 5.5 } catch (e) { return 5.5 } };   // v25.9: starts only ~10 s before the end (25 s on a slow net), ONE slow request   // seconds before the end when the next song starts coming in (one request, read slowly)   // v25.4: the NEXT song starts downloading when this many seconds of the current song are left
 function preSchedule() {
    // v25.4: called from timeupdate; fires preloadNext() at ~PRE_AT s left even if the background wakes us only every few seconds
   if (PRE.sched || PRE.busy || !(au.duration > 0) || !isFinite(au.duration)) return;
@@ -532,7 +690,10 @@ const preKey = t => t && (ytId(t) || t.uri || '');   // v23.8-fix6: NO tier in t
        keeps one shared media cache per renderer, so when the current song ends and we point `au` at the
        same URL, the data is already there -> the next song starts at once.
    Memory: nothing is kept in JS. The media cache holds a small window and drops it by itself. */
-const pre = (() => {
+const pre = NATAU ? {   // v27: the next song is queued in the NATIVE player (ExoPlayer buffers it and starts it gaplessly, even when this page sleeps)
+  set src(u) { au._next(u) }, get src() { return au._nextUrl },
+  removeAttribute() { au._next('') }, load() {}
+} : (() => {
   try {
     const el = document.createElement('audio');
     el.id = 'pre'; el.preload = 'auto'; el.muted = true; el.volume = 0;
@@ -735,6 +896,7 @@ async function preloadNext() {
     /* v23.8-fix4: and never next to a song that is still filling its own buffer (see netFree()). */
     if (!netFree()) return;
     if (!pre) return;
+    if (NATAU && S.rep === 'one') return;   // v27: repeat-one must not queue another song in the native player
     const n = S.queue[S.qi + 1]; if (!n) return;
     const key = preKey(n); if (!key || PRE.key === key || (ytId(n) && S.dl[ytId(n)])) return;
     const rem = (au.duration > 0 && isFinite(au.duration)) ? au.duration - au.currentTime : 9999;
@@ -1262,6 +1424,7 @@ au.addEventListener('error', async () => {
 /* ───────── smooth playback: stall recovery ───────── */
 let stallT = 0, stallN = 0, errT = 0, startWD = 0; const PFAIL = { n: 0 };
 function recover(why) {
+  if (NATAU && why === 'stall') return false;   // v27: ExoPlayer rebuffers / retries by itself
   if (starting() || !au.src || au.src.startsWith('blob:') || !navigator.onLine || stallN >= 3) return false;
   stallN++; const pos = au.currentTime || 0, src = au.src;
   try { au.src = src; au.load(); const go = () => { au.removeEventListener('loadedmetadata', go); if (pos > 1) au.currentTime = pos; au.play().catch(() => {}) }; au.addEventListener('loadedmetadata', go) } catch (e) { return false }
@@ -1285,7 +1448,7 @@ au.addEventListener('playing', () => { playGateClose(); failRun = 0; PFAIL.n = 0
 /* v23.4: NO automatic resume. If a call, reel, video or another app takes the audio, the song stays paused until the user taps play. */
 
 /* ───────── sound: gentle bass (everyone) + extra clarity (Premium) ───────── */
-let AX = null, EQ_OK = null;
+let AX = null, EQ_OK = NATAU ? false : null;   // v27: the WebAudio sound chain only works on a real <audio> element
 function eqCached() {
   if (EQ_OK !== null) return true;
   const c = store.get('lm-eq-cors'), fresh = Date.now() - (+store.get('lm-eq-ts') || 0) < 864e5;
@@ -1311,7 +1474,7 @@ async function eqProbe(url) {
 let fadeM = 1, srcCors = false, corsRetried = false;
 const FADE_S = 2;   // v23.2: the last 2 seconds of every song fade out smoothly, then the next song starts
 { const na = document.getElementById('np-auto'); if (na) na.hidden = true }   // v24: autoplay is always on
-const VOL_PLAIN = .5;   // used when the sound chain is not possible (no CORS / old WebView): at least a softer level
+const VOL_PLAIN = NATAU ? 1 : .5;   // used when the sound chain is not possible (no CORS / old WebView): at least a softer level
 try { au.volume = VOL_PLAIN } catch (e) {}
 /* v24 sound: "Spotify-like" = flat, smooth, loudness-controlled (their Normal level is quieter than raw files) - warm body, soft highs,
    a limiter so nothing is sharp. Bass boost OFF = natural bass. Bass boost ON = clear punchy kick (62 Hz thump + 105 Hz body). */
@@ -3524,6 +3687,7 @@ function nativeSync(force) {
 }
 window.lmCmd = c => {          // lock screen + notification buttons (the Android MediaSession sends these)
   c = String(c || '');
+  if (c === 'auk') { if (NATAU) { try { au._poll() } catch (e) {} } return }   // v27: the native player has news
   if (c === 'toggle') act.toggle();
   else if (c === 'play') { userPaused = false; if (!au.getAttribute('src') || au.error) startPhone(false); else au.play().catch(() => {}) }
   else if (c === 'pause') { userPaused = true; au.pause() }
