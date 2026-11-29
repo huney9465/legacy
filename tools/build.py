@@ -44,6 +44,23 @@ def patch_js(t):
 def patch_html(t):
     return re.sub(r"(app\.(?:css|js)\?v=)\d+\.\d+", lambda m: m.group(1) + NEW, t)
 
+# ---- v27: refuse to build an APK whose web files are missing / empty / cut off (that gave an UNSTYLED app: giant black icons, grey buttons)
+def need(rel, min_bytes, must):
+    p = os.path.join(APK_DIR, rel)
+    if not os.path.exists(p):
+        sys.exit(f"BUILD STOPPED: apk/{rel} is MISSING - upload it again (right folder, same name).")
+    t = open(p, encoding="utf-8", errors="replace").read()
+    if len(t) < min_bytes or must not in t:
+        sys.exit(f"BUILD STOPPED: apk/{rel} looks broken ({len(t)} bytes, expected more than {min_bytes} and it must contain {must!r}). Upload the file again.")
+    return t
+
+_css = need("assets/static/pwa/app.css", 40000, ":root{--bg:")
+_c = re.sub(r"/\*.*?\*/", "", _css, flags=re.S)
+if _c.count("{") != _c.count("}"):
+    sys.exit("BUILD STOPPED: apk/assets/static/pwa/app.css is cut off ({ and } do not match). Upload the file again.")
+need("assets/static/pwa/app.js", 150000, "const CV = ")
+need("assets/index.html", 2000, "app.css?v=")
+
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 if os.path.exists(OUT):
     os.remove(OUT)
