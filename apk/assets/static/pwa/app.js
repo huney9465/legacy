@@ -33,7 +33,7 @@
    NOTE: bump CV below together with APP_VERSION in pwa.py on every release. */
 (() => {
 'use strict';
-const CV = '23.9';
+const CV = '24.0';
 /* APK mode: the Android app bundles these files and talks to the server over HTTPS with a token (window.LM_BASE is set by its index.html).
    On the website / installed PWA LM_BASE is empty and everything works exactly as before (cookie login, same origin). */
 const NAT = (typeof window.LM_BASE === 'string' && window.LM_BASE) ? window.LM_BASE.replace(/\/$/, '') : '';
@@ -2300,7 +2300,7 @@ async function downloads(inHome) {
   if (inHome) { if ($('#h1')) $('#h1').outerHTML = h } else view.innerHTML = h;
 }
 
-/* ───────── playlist cover photo + background (v23.9): stored on the server, shown everywhere the playlist shows ───────── */
+/* ───────── playlist cover photo + background (v24.0): stored on the server, shown everywhere the playlist shows ───────── */
 const PA = { map: {}, blob: new Map(), kind: '', code: '' };
 const plc = c => esc(String(c || '').toUpperCase());
 async function plArtLoad() { try { const d = await api('/api/app/pl-art'); PA.map = (d && d.art) || {}; plArtApply() } catch (e) {} }
@@ -3928,6 +3928,7 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
   if (NAT) { const ex = $('.np-ex'); if (ex) ex.insertAdjacentHTML('afterbegin', '<button class="ib" data-a="speed" id="np-speed" aria-label="Playback speed">1x</button>'); applySpeed() }
   await Promise.race([syncDown(), new Promise(r => setTimeout(r, 2500))]);
   route(); poll(); restoreLast();
+  try { lmListenBoot() } catch (e) {}   // v25.15: a song remembered by the Discord 'Play on Legacy Music' button starts by itself
   /* v23.8-fix5: measure the real internet speed (Mbps) a few seconds after the app is up, then at
      most every 15 min, and again whenever the connection changes. The result picks the audio quality. */
   setTimeout(() => { try { aqProbe() } catch (e) {} }, 6000);
@@ -3943,6 +3944,49 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
     let rl = false; navigator.serviceWorker.addEventListener('controllerchange', () => { if (!rl && updShown) { rl = true; location.reload() } });
   }
 })();
+
+/* v25.15 Listen Along (NEW, self-contained; no search / related / queue / autoplay code is touched).
+   - A song opened from Discord ("Play on Legacy Music" / "Listen Along" -> website /listen page) is remembered on the server for this Discord account.
+     After install + login the app asks /api/listen/pending once, starts that song, then tells the server to forget it.
+   - A legacymusic://listen?id=..&t=..&a=.. link (app already installed) reaches the page as  #listen/<id>?t=..&a=..  and starts the same way. */
+function lmListenTrack(id, t, a) {
+  return nt({ title: t || '', author: a || '', uri: 'https://www.youtube.com/watch?v=' + id, identifier: id, thumbnail: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg', duration: 0 });
+}
+function lmListenPlay(id, t, a) {
+  if (!/^[\w-]{11}$/.test(id || '')) return false;
+  if (mode() !== 'phone') { toast('Turn on phone playback to play this song here'); return false }
+  const tr = lmListenTrack(id, t, a);
+  S.queue = [tr]; S.qi = 0; S.orig = null; S.shuf = false; ALB_Q = null; ALB_NEXT = false;
+  startPhone(true);
+  return true;
+}
+async function lmListenBoot() {
+  if (S.offline) return;
+  let d; try { d = await api('/api/listen/pending') } catch (e) { return }          // older server without listen.py: nothing happens
+  const p = d && d.pending; if (!p || !p.id) return;
+  if (lmListenPlay(p.id, p.title, p.author)) { try { await api('/api/listen/pending/clear', { method: 'POST' }) } catch (e) {} }
+}
+function lmListenHash() {
+  const m = /^#listen\/([\w-]{11})(?:\?(.*))?$/.exec(location.hash || ''); if (!m) return;
+  const q = new URLSearchParams(m[2] || '');
+  history.replaceState(null, '', location.pathname + location.search + '#home');
+  lmListenPlay(m[1], q.get('t') || '', q.get('a') || '');
+  route();
+}
+addEventListener('hashchange', lmListenHash);
+setTimeout(() => { try { if (S.cfg) lmListenHash() } catch (e) {} }, 1500);
+/* v25.15: every song change / play / pause is announced as the event 'lm-now' (same shape as the dashboard player) so the Windows shell can feed Discord.
+   A cheap 2 s check of S.cur - no native call, nothing else in the player is touched. */
+let lmNowK = '';
+setInterval(() => {
+  try {
+    const t = (mode() === 'phone' && !S.offline) ? S.cur : null,      // ONLY a song playing on this phone / PC. Bot (voice channel) songs never make a card.
+      k = t ? (t.identifier || t.uri || t.title) + '|' + (S.playing ? 1 : 0) : '';
+    if (k === lmNowK) return; lmNowK = k;
+    window.dispatchEvent(new CustomEvent('lm-now', { detail: t ? { id: ytId(t) || t.identifier || '', title: t.title, author: t.author, thumb: t.thumbnail || '', dur: Math.round((au.duration > 0 && isFinite(au.duration) ? au.duration : t.duration / 1000 || 0) * 1000), pos: Math.round((au.currentTime || 0) * 1000), playing: !!S.playing } : null }));
+  } catch (e) {}
+}, 2000);
+window.lmListen = (id, t, a) => lmListenPlay(id, t, a);     // the Android / Windows shell can call this directly when it gets a legacymusic://listen link
 
 /* v25.13: when you leave the app (game, home screen) the big cover pictures are released from the phone's memory after 2 s and put back when you return;
    the old saved song pieces (not used any more since v25.10) are deleted once. Less memory and disk work next to a game. */
