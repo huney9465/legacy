@@ -2864,7 +2864,7 @@ async function lyricsFallback(t) {
   const dur = Math.round((t.duration || 0) / 1000), eu = encodeURIComponent;
   const tm = (u, ms) => Promise.race([fetch(u).then(r => r.ok ? r.json() : null), new Promise((_, rj) => setTimeout(() => rj(new Error('t')), ms || 5500))]).catch(() => null);
   const pick = a => { if (!Array.isArray(a) || !a.length) return null; const ok = a.filter(x => !dur || !x.duration || Math.abs(x.duration - dur) <= 8); const pool = ok.length ? ok : a; return pool.find(x => x.syncedLyrics) || pool.find(x => x.plainLyrics) || null };
-  const mk = d => { let lines = parseLrc(d.syncedLyrics || ''); const plain = d.plainLyrics || lines.map(l => l.x).join('\n'), pn = plain.split('\n').filter(x => x.trim()).length; if (lines.length && pn > 8 && lines.length < pn * .6) lines = []; return { lines, plain } };   // v24.3: a timed list that misses a big part of the song -> show the full text instead
+  const mk = d => { let lines = lyAutoSync(parseLrc(d.syncedLyrics || ''), d.duration, dur); const plain = d.plainLyrics || lines.map(l => l.x).join('\n'), pn = plain.split('\n').filter(x => x.trim()).length; if (lines.length && pn > 8 && lines.length < pn * .6) lines = []; return { lines, plain } };   // v24.3: a timed list that misses a big part of the song -> show the full text instead
   // v24: every lrclib question is asked AT THE SAME TIME (before: one after another, up to 7 s each)
   const getP = tm(`https://lrclib.net/api/get?track_name=${eu(title)}&artist_name=${eu(art_)}${dur ? '&duration=' + dur : ''}`, 5000);
   const sPs = [title + ' ' + art_, title, au0 + ' ' + title, strip(rawT), rawT.replace(/\(.*?\)|\[.*?\]/g, ' ')].filter((q, k, r) => q.trim() && r.indexOf(q) === k).map(q => tm('https://lrclib.net/api/search?q=' + eu(q.trim()), 5500).then(pick));
@@ -3188,11 +3188,23 @@ function shuffleToggle() {
 /* ───────── lyrics (v22.6): written in the song's own language, full-screen view, no copying ───────── */
 const LY = { key: '', lines: [], plain: '', idx: -1, vi: -2, adj: 0, state: 'none' }, lyCache = new Map(), LYV = { on: false, pp: null };
 const cleanT = s => String(s || '').replace(/\(.*?\)|\[.*?\]|official.*|lyric.*|video.*|\|.*|ft\..*|feat\..*/gi, '').replace(/\s+/g, ' ').trim();
+/* v25: AUTO SYNC. Timed lyrics belong to one recording; if our file is longer / shorter (extra intro, cut intro, sped-up / slowed) the lines drift.
+   Compare the length of the lyrics' recording with this song: a small difference = the whole text is shifted, a bigger one = it is stretched. */
+function lyAutoSync(lines, lrcDur, trackDur) {
+  try {
+    if (!lines || !lines.length || !(lrcDur > 30) || !(trackDur > 30)) return lines;
+    const diff = trackDur - lrcDur, ad = Math.abs(diff); if (ad < 2) return lines;
+    const k = trackDur / lrcDur;
+    if (ad <= 20) return lines.map(l => ({ t: Math.max(0, Math.round((l.t + diff) * 100) / 100), x: l.x }));
+    if (k > .75 && k < 1.33) return lines.map(l => ({ t: Math.round(l.t * k * 100) / 100, x: l.x }));
+  } catch (e) {}
+  return lines;
+}
 const parseLrc = s => { const out = []; String(s || '').split('\n').forEach(l => { const ts = []; let m, re = /\[(\d+):(\d+(?:[.:]\d+)?)\]/g, last = 0; while ((m = re.exec(l)) && m.index === last) { ts.push((+m[1]) * 60 + parseFloat(m[2].replace(':', '.'))); last = re.lastIndex } const x = l.slice(last).trim(); if (ts.length && x) ts.forEach(t => out.push({ t, x })) }); return out.sort((a, b) => a.t - b.t) };   // v24.3: repeated lines "[00:10][00:50] text" are no longer lost
 async function lyricsFetch(t) {
   // 1) our server: finds the lyrics and writes them in the song's language (Punjabi -> Gurmukhi, Hindi -> Devanagari ...)
   try {
-    const q = `/api/app/lyrics?title=${encodeURIComponent(t.title)}&author=${encodeURIComponent(t.author)}&dur=${Math.round((t.duration || 0) / 1000)}&av=${CV}`;
+    const q = `/api/app/lyrics?title=${encodeURIComponent(t.title)}&author=${encodeURIComponent(t.author)}&dur=${Math.round((t.duration || 0) / 1000)}&gen=1&av=${CV}`;   // gen=1: if no lyrics exist anywhere, the server listens to the song and writes them (any language, Punjabi too)
     const j = await Promise.race([api(q), new Promise((_, rj) => setTimeout(() => rj(new Error('slow')), 30000))]);
     if (j && ((j.lines && j.lines.length) || j.plain)) return { lines: j.lines || [], plain: j.plain || '' };
   } catch (e) { if (e && e.offline) return null }
@@ -3217,14 +3229,14 @@ function lyReest() { if (!LY.est || !LY.plain) return; const e = lyEst(LY.plain)
 /* v24.4: every song gets its OWN animation style (6 styles, picked from the song name) */
 function lyAnimSet(key) { let h = 0; for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0; document.documentElement.setAttribute('data-lya', String(h % 6)) }
 function lyApply(d) {
-  if (d) d = { lines: (d.lines || []).map(l => ({ t: l.t, x: lyNoEmoji(l.x) })).filter(l => l.x), plain: String(d.plain || '').split('\n').map(lyNoEmoji).join('\n') };
+  if (d) d = { lines: (d.lines || []).map(l => ({ t: l.t, x: lyNoEmoji(l.x), w: l.w })).filter(l => l.x), plain: String(d.plain || '').split('\n').map(lyNoEmoji).join('\n') };
   LY.lines = (d && d.lines) || []; LY.plain = (d && d.plain) || LY.lines.map(l => l.x).join('\n'); LY.est = false; if (!LY.lines.length && LY.plain) { const e = lyEst(LY.plain); if (e) { LY.lines = e; LY.est = true } }
   LY.state = (LY.lines.length || LY.plain) ? 'ok' : 'none';
   LY.idx = -1; LY.vi = -2; LY.adj = +store.get('lm-lyadj:' + LY.key) || 0;
   if (LY.state === 'ok') { $('#np-lcard').hidden = false; lyricsTick(S.cur ? au.currentTime * 1000 : 0, true) }
   lyvRender(); lypRender();
 }
-const lySig = d => ((d && d.lines) || []).slice(0, 4).map(x => x.x).join('|') + ((d && d.lines) || []).length;
+const lySig = d => { const L = (d && d.lines) || []; return L.slice(0, 4).map(x => x.x).join('|') + L.length + '@' + [0, L.length >> 1, L.length - 1].map(k => L[k] ? Math.round(L[k].t) : '').join(',') };   // v25.2: a re-timed copy (same words, new times) now also replaces the first one
 async function lyricsLoad(t) {
   const key = t.title + '|' + t.author; if (LY.key === key) return; LY.key = key; lyAnimSet(key); LY.lines = []; LY.plain = ''; LY.idx = -1; LY.state = 'loading'; LY.adj = 0;
   $('#np-lyr').textContent = ''; $('#np-lcard').hidden = true; lyvHead(t); lyvRender();
@@ -3243,13 +3255,14 @@ async function lyricsLoad(t) {
 }
 // FIX: Lyrics sync — subtract a small lookahead offset (0.35 s) so the
 //      highlighted line matches what the ear hears, not what arrived early.
-const LY_OFFSET_S = 0.35;
+const LY_OFFSET_S = -0.3;   // v25: lyrics were running behind the song -> now a touch ahead (was +0.35 s late)
 const lyIdx = posMs => { const s = posMs / 1000 - LY_OFFSET_S - (LY.adj || 0); let i = LY.lines.length - 1; while (i >= 0 && LY.lines[i].t > s) i--; return i };
 /* v24: word by word. A synced line only has ONE time (when it starts), so the words inside it are spread over the time the line is really sung
    (by word length, never longer than ~0.1 s per letter). Before the first line starts, nothing is lit (intro / music only). */
 function lyWordsFor(i) {
   const l0 = LY.lines[i]; if (!l0) return null;
   if (l0._w) return l0._w;
+  if (l0.w && l0.w.length) { const e0 = l0.w[l0.w.length - 1].e, sg = Math.max(.4, e0 - l0.t); return l0._w = { sing: sg, words: l0.w.map(o => ({ w: o.x, s: Math.max(0, (o.t - l0.t) / sg), e: Math.min(1, Math.max((o.t - l0.t) / sg + .02, (o.e - l0.t) / sg)) })) } }   // v25.2: real word times from the server's audio alignment
   const ws = l0.x.split(/\s+/).filter(Boolean); if (!ws.length) return null;
   const gap = (LY.lines[i + 1] ? LY.lines[i + 1].t : l0.t + 5) - l0.t, total = ws.reduce((a, w) => a + Math.max(1.5, w.length), 0);
   const sing = gap <= 6 ? Math.max(gap - .15, .4) : Math.min(gap - .15, Math.max(3.5, l0.x.length * .16)); let acc = 0;   // normal gap = the line is sung the whole gap; a long gap = instrumental break after the line
@@ -3269,8 +3282,25 @@ let WL = false;
 const wordWant = () => S.playing && mode() === 'phone' && !document.hidden && LY.lines.length && (LYV.on || !$('#np').hidden);
 function wordLoop() { if (!wordWant()) { WL = false; return } try { wordTick() } catch (e) {} requestAnimationFrame(wordLoop) }
 function wordKick() { if (!WL && wordWant()) { WL = true; requestAnimationFrame(wordLoop) } }
+/* v25.2: when nobody is singing (intro, music break, outro) the lyrics step aside and a small animated "tune" (notes + moving bars) plays instead;
+   the next sung line takes its place by itself. Only for lyrics with real times (never for the length-spread estimate). */
+const TUNE_HTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v11.6A3.5 3.5 0 1 0 11 18V7.8l8-1.6v6.4A3.5 3.5 0 1 0 21 16V3z"/></svg><i></i><i></i><i></i><i></i><i></i><svg viewBox="0 0 24 24" aria-hidden="true" class="n2"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3z"/></svg>';
+function lyInstr(posMs) {
+  const L = LY.lines; if (!L.length || LY.est) return false;
+  const now = posMs / 1000 - LY_OFFSET_S - (LY.adj || 0), i = lyIdx(posMs);
+  if (i < 0) return L[0].t > 4 && now >= .4 && L[0].t - now > 1.5;
+  const W = lyWordsFor(i), end = L[i].t + (W ? W.sing : 3), next = L[i + 1] ? L[i + 1].t : Infinity, durS = isFinite(au.duration) && au.duration > 0 ? au.duration : 0;
+  if (!L[i + 1]) return now > end + .9 && (!durS || durS - now > 2.5);
+  return now > end + .6 && next - now > 1.2 && next - end > 3.5;
+}
+function lyTuneTick(posMs) {
+  let on = false; try { on = lyInstr(posMs) } catch (e) {}
+  if (on !== LY.tn) { LY.tn = on; document.documentElement.toggleAttribute('data-lytune', on); if (!on) { const n = document.getElementById('np-lyr'); if (n && n.firstElementChild) n.textContent = LY.idx >= 0 && LY.lines[LY.idx] ? LY.lines[LY.idx].x : '' } }
+  const bx = document.getElementById('lyv-box'); if (bx && !bx.querySelector('.lytune')) { const d = document.createElement('div'); d.className = 'lytune'; d.innerHTML = TUNE_HTML; bx.appendChild(d) }
+  if (on) { const n = document.getElementById('np-lyr'); if (n && !n.firstElementChild) { n.innerHTML = '<span class="lytune lytune-i">' + TUNE_HTML + '</span>' } }
+}
 function lyricsTick(posMs, force) {
-  wordKick();
+  wordKick(); lyTuneTick(posMs);
   lyvTick(posMs, force); lypTick(posMs, force);
   if (!LY.lines.length) { if (force && LY.plain) { $('#np-lines').innerHTML = LY.plain.split('\n').filter(Boolean).slice(0, 6).map(x => `<p>${esc(x)}</p>`).join('') } return }
   const i = lyIdx(posMs);
@@ -4176,10 +4206,12 @@ document.addEventListener('visibilitychange', () => {
 
 /* v24.2: SOUND (native player). bass boost on/off + bass power 0-110 % + clear voice. Android applies it in PlaybackService (equalizer + bass boost):
    deep bass in the background, the voice in front, nothing sharp. Same three settings as the desktop app. */
-function fxBass() { const v = store.get('lm-bass'); return v === null || v === '' ? true : v === '1' }
+function fxBass() { const v = store.get('lm-bass'); return v === '1' }   // v25: Bass boost is OFF for every user until they switch it on themselves (Settings -> Bass boost)
+/* v25: one-time reset - the booster starts OFF after this update (users turn it on/off by hand) */
+try { if (store.get('lm-bass-rs25') !== '1') { store.set('lm-bass', '0'); store.set('lm-bass-rs25', '1') } } catch (e) {}
 function fxClear() { const v = store.get('lm-clear'); return v === null || v === '' ? true : v === '1' }
-function fxPct() { const v = parseInt(store.get('lm-bassp'), 10); return isFinite(v) ? Math.max(0, Math.min(110, v)) : 60 }
-function fxLvl() { const v = parseInt(store.get('lm-lvl'), 10); return 60 }   // fixed, a little quieter on purpose: other people's voices stay audible at full phone volume
+function fxPct() { const v = parseInt(store.get('lm-bassp'), 10); return isFinite(v) ? Math.max(0, Math.min(110, v)) : 85 }
+function fxLvl() { return 70 }   // fixed, a little quieter on purpose: other people's voices stay audible at full phone volume
 function fxPush() { try { if (NATAU && bridge && bridge.plFx) bridge.plFx(fxBass() ? 1 : 0, fxPct(), fxClear() ? 1 : 0, fxLvl()) } catch (e) {} }
 document.addEventListener('input', e => {
   const x = e.target; if (!x) return;
