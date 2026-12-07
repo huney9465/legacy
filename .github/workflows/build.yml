@@ -27,6 +27,9 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > build/release.keystore
             echo "Using the keystore from secrets."
+          elif [ -f keys/release.keystore ]; then
+            cp keys/release.keystore build/release.keystore
+            echo "Using keys/release.keystore from the repository (password legacy123456, alias legacymusic)."
           else
             echo "::warning::KEYSTORE_BASE64 secret is missing - creating a NEW key. Phones with the app installed will NOT be able to update. Save the NEW-KEYSTORE artifact and add it as a secret."
             keytool -genkeypair -keystore build/release.keystore -storepass legacy123456 -keypass legacy123456 \
