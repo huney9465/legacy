@@ -190,6 +190,18 @@ if "POST_PROMOTED_NOTIFICATIONS" not in t:
         m = re.search(r'<application\b', t)
         assert m, "<application> not found in manifest"
         t = t[:m.start()] + perm.lstrip("\n") + "\n    " + t[m.start():]
+# v25.16: legacymusic://listen?id=..&t=..&a=.. (the Discord / website "Play on Legacy Music" button) opens the song in the app
+if 'android:host="listen"' not in t:
+    i = t.find('com.legacymusic.app.MainActivity"')
+    assert i >= 0, "MainActivity not found in manifest"
+    j = t.find("</activity>", i)
+    assert j >= 0, "</activity> of MainActivity not found"
+    flt = ('\n            <intent-filter>\n                <action android:name="android.intent.action.VIEW"/>'
+           '\n                <category android:name="android.intent.category.DEFAULT"/>'
+           '\n                <category android:name="android.intent.category.BROWSABLE"/>'
+           '\n                <data android:scheme="legacymusic" android:host="listen"/>'
+           '\n            </intent-filter>\n        ')
+    t = t[:j] + flt + t[j:]
 if "MediaButtonRx" not in t:
     rx = ('\n        <receiver android:enabled="true" android:exported="true" android:name="com.legacymusic.app.MediaButtonRx">'
           '\n            <intent-filter>\n                <action android:name="android.intent.action.MEDIA_BUTTON"/>'
