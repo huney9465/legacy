@@ -778,3 +778,58 @@ html.bgd #np-bg,html.bgd #lyv-bg{display:none!important}
 #lyv-bg{filter:blur(16px)!important;transform:none!important;inset:0!important}
 body.playing #np-art{animation:none!important}
 .card .cv b{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+
+/* ───── v24.3: Up next / Lyrics / Related always reachable (also while a playlist plays) ───── */
+#np.panlock{overflow:hidden}
+.np-tabs{position:sticky;bottom:0;z-index:4;margin:auto -22px 0;padding:0 22px;background:linear-gradient(rgba(12,12,15,0),rgba(12,12,15,.97) 34%)}
+
+/* ───── v24.3: lyrics animation (opacity + transform only: no blur, so it never makes the song lag) ───── */
+#lyv-lines p,.lyp-in p{color:#fff;opacity:.34;transform:scale(.96);transform-origin:left center;transition:opacity .5s ease,transform .6s cubic-bezier(.2,.8,.2,1)}
+#lyv-lines p.past,.lyp-in p.past{opacity:.3}
+#lyv-lines p.n1,.lyp-in p.n1{opacity:.6}
+#lyv-lines p.n2,.lyp-in p.n2{opacity:.46}
+#lyv-lines p.far,.lyp-in p.far{opacity:.24}
+#lyv-lines p.cur,.lyp-in p.cur{opacity:1;transform:scale(1.045);animation:lycur .6s cubic-bezier(.2,.9,.2,1) both}
+#lyv-lines p.pl,.lyp-in p.pl{opacity:.95;transform:none;animation:none}
+@keyframes lycur{0%{transform:translateY(12px) scale(.96)}55%{transform:translateY(-2px) scale(1.07)}100%{transform:translateY(0) scale(1.045)}}
+#lyv-bg{animation:lybg 16s ease-in-out infinite alternate;will-change:transform}
+@keyframes lybg{0%{transform:scale(1.15) translate3d(0,0,0)}100%{transform:scale(1.3) translate3d(-2.5%,2%,0)}}
+#lyv::before{content:"";position:absolute;left:-20%;top:-10%;width:140%;height:60%;z-index:0;pointer-events:none;background:radial-gradient(ellipse at 30% 40%,rgba(255,255,255,.13),transparent 62%);animation:lyglow 9s ease-in-out infinite alternate}
+@keyframes lyglow{0%{transform:translate3d(-6%,0,0);opacity:.5}100%{transform:translate3d(8%,6%,0);opacity:1}}
+.lyv-prog-glow,#lyv-prog{transition:width .25s linear}
+@media (prefers-reduced-motion:reduce){#lyv-bg,#lyv::before,#lyv-lines p.cur,.lyp-in p.cur{animation:none!important}}
+
+/* v24.4 LYRICS, video-edit look: the line that is sung glows and pops, lines away from it go soft (depth of field),
+   the colour of the song cover breathes behind. Only transform / opacity / filter on a few lines = light on the phone. No emoji. */
+#lyv-lines p.cur,.lyp-in p.cur{text-shadow:0 0 22px rgba(255,255,255,.38),0 2px 14px rgba(0,0,0,.45);letter-spacing:.2px}
+#lyv-lines p.n1,.lyp-in p.n1{filter:blur(.4px)}
+#lyv-lines p.n2,.lyp-in p.n2{filter:blur(1.2px)}
+#lyv-lines p.far,.lyp-in p.far,#lyv-lines p.past,.lyp-in p.past{filter:blur(2.2px)}
+#lyv-lines p.cur .w{transition:--f .12s linear;text-shadow:none;filter:drop-shadow(0 0 10px rgba(255,255,255,.35))}
+#lyv::after{background:radial-gradient(ellipse at 50% 42%,rgba(0,0,0,0) 0,rgba(0,0,0,.28) 100%),linear-gradient(rgba(0,0,0,.12),rgba(0,0,0,.62))}
+html.bgd #lyv-lines p.n1,html.bgd #lyv-lines p.n2,html.bgd #lyv-lines p.far,html.bgd #lyv-lines p.past,html.bgd .lyp-in p{filter:none!important}
+@media (prefers-reduced-motion:reduce){#lyv-lines p,.lyp-in p{filter:none!important}}
+
+/* v24.4 LYRICS, editor style: when a line starts, its words slide up one after another (soft blur -> sharp, a little overshoot), like a lyric video.
+   Only transform / opacity / filter on the words of ONE line. No emoji, no pictures. */
+@keyframes lywin{0%{opacity:0;transform:translateY(.7em) scale(.92);filter:blur(6px)}60%{opacity:1;transform:translateY(-.08em) scale(1.02);filter:blur(0)}100%{opacity:1;transform:none;filter:blur(0)}}
+#lyv-lines p.cur .w,.lyp-in p.cur .w,#np-lines p.cur .w{display:inline-block;animation:lywin .62s cubic-bezier(.2,.9,.25,1) both;animation-delay:calc(var(--i,0)*65ms)}
+#lyv-lines p.past,.lyp-in p.past{transform:translateY(-3px) scale(.96)}
+@media (prefers-reduced-motion:reduce){#lyv-lines p.cur .w,.lyp-in p.cur .w,#np-lines p.cur .w{animation:none!important}}
+html.bgd #lyv-lines p.cur .w,html.bgd .lyp-in p.cur .w{animation-duration:.4s}
+
+/* v24.4: lines that are NOT sung yet are completely hidden (fully blurred, no opacity). They come out of the blur only when their turn starts. */
+#lyv-lines p,.lyp-in p{transition:opacity .55s ease,transform .6s cubic-bezier(.2,.8,.2,1),filter .6s ease,color .25s}
+#lyv-lines p.fut,.lyp-in p.fut{opacity:0!important;filter:blur(18px)!important;transform:translateY(18px) scale(.94)!important;animation:none!important}
+/* v24.4: a different word animation for every song (html[data-lya] = 0..5, chosen from the song name) */
+@keyframes lyzoom{0%{opacity:0;transform:scale(1.9);filter:blur(10px)}100%{opacity:1;transform:none;filter:blur(0)}}
+@keyframes lyleft{0%{opacity:0;transform:translateX(-1.3em);filter:blur(7px)}65%{opacity:1;transform:translateX(.06em);filter:blur(0)}100%{opacity:1;transform:none}}
+@keyframes lytilt{0%{opacity:0;transform:translateY(.55em) rotate(-9deg);filter:blur(5px)}100%{opacity:1;transform:none;filter:blur(0)}}
+@keyframes lydrop{0%{opacity:0;transform:translateY(-.9em) scale(.88);filter:blur(7px)}60%{opacity:1;transform:translateY(.07em) scale(1.02);filter:blur(0)}100%{opacity:1;transform:none}}
+@keyframes lyfade{0%{opacity:0;filter:blur(12px)}100%{opacity:1;filter:blur(0)}}
+html[data-lya="1"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lyzoom;animation-duration:.55s}
+html[data-lya="2"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lyleft;animation-duration:.6s}
+html[data-lya="3"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lytilt;animation-duration:.58s}
+html[data-lya="4"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lydrop;animation-duration:.62s}
+html[data-lya="5"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lyfade;animation-duration:.8s}
+@media (prefers-reduced-motion:reduce){#lyv-lines p.fut,.lyp-in p.fut{transform:none!important}}
