@@ -48,6 +48,10 @@ import androidx.media3.datasource.cache.SimpleCache;
 import java.io.File;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import java.util.ArrayList;
 
@@ -150,14 +154,14 @@ public final class PlaybackService extends Service {
     private android.media.audiofx.BassBoost bass;
     private android.media.audiofx.Equalizer eq;
     /* v24.2 SOUND: set by the page (bridge plFx). bass on/off, bass power 0-110 %, clear voice. */
-    private static volatile boolean sFxBass = true;
+    private static volatile boolean sFxBass = false;   // v25: OFF until the user turns it on
     private static volatile boolean sFxClear = true;
-    private static volatile int sFxPct = 60;
-    private static volatile int sFxLevel = 60;   // fixed output level (about -4.4 dB): the phone at full volume still lets you hear people around you
+    private static volatile int sFxPct = 85;
+    private static volatile int sFxLevel = 70;   // fixed output level (about -4.4 dB): the phone at full volume still lets you hear people around you
     private android.media.audiofx.LoudnessEnhancer loud;
     private static volatile float sHead = 1.0f;
     /* v24.3: the volume setting stays 60 (untouched); the song plays as if it were 64 (+6.7 %, about +0.56 dB). */
-    private static final float SOUND_TRIM = 64f / 60f;
+    private static final float SOUND_TRIM = 66f / 60f;   // v25: a bit louder (together with level 70)
     /* v24.2 SONG CACHE: every song that plays is kept on the phone (LRU, 256 MB); the NEXT song is downloaded into the same cache while this one plays. */
     private static SimpleCache sCache;
     private static CacheDataSource.Factory sCacheFactory;
@@ -301,7 +305,7 @@ public final class PlaybackService extends Service {
                 applyFx();
             } else if ("vol".equals(op)) {
                 if (player != null) {
-                    player.setVolume(sVol * sHead * Math.min(1f, sFxLevel / 100f) * SOUND_TRIM);
+                    player.setVolume(volMul());
                 }
             } else if ("rate".equals(op)) {
                 if (player != null) {
@@ -345,14 +349,22 @@ public final class PlaybackService extends Service {
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build();
-        player = new ExoPlayer.Builder(this)
+        DefaultRenderersFactory renderers = new DefaultRenderersFactory(this) {
+            @Override
+            protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput, boolean enableAudioTrackPlaybackParams) {
+                return new DefaultAudioSink.Builder(context)
+                        .setAudioProcessors(new AudioProcessor[] {new LmFx()})
+                        .build();
+            }
+        };
+        player = new ExoPlayer.Builder(this, renderers)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(dsf))
                 .setLoadControl(loadControl)
                 .setAudioAttributes(attrs, true)
                 .setHandleAudioBecomingNoisy(true)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build();
-        player.setVolume(sVol * sHead * Math.min(1f, sFxLevel / 100f) * SOUND_TRIM);
+        player.setVolume(volMul());
         player.setPlaybackSpeed(sRate);
         player.addListener(new Player.Listener() {
             @Override
@@ -589,7 +601,44 @@ public final class PlaybackService extends Service {
     }
 
     /** Deep bass stays low and in the background (60-250 Hz up, low-mud down), the voice (0.7-3 kHz) comes forward, 3-7 kHz is never pushed (not sharp). */
+    /** v25.3: with the in-app sound (LmFx) the song plays at its own level (the demo level); the old fixed trim only applies to the phone-effects fallback. */
+    private static final boolean DSP = true;
+
+    private float volMul() {
+        return DSP ? sVol : sVol * sHead * Math.min(1f, sFxLevel / 100f) * SOUND_TRIM;
+    }
+
     private void applyFx() {
+        if (DSP) {   // v25.3: the sound is made by LmFx (same on every phone) -> the phone's own Equalizer / BassBoost / Loudness stay flat and off
+            LmFx.sOn = sFxBass;
+            LmFx.sPct = sFxPct;
+            try {
+                if (eq != null) {
+                    short nb = eq.getNumberOfBands();
+                    for (short b = 0; b < nb; b++) {
+                        eq.setBandLevel(b, (short) 0);
+                    }
+                    eq.setEnabled(false);
+                }
+                if (bass != null) {
+                    bass.setStrength((short) 0);
+                    bass.setEnabled(false);
+                }
+                if (loud != null) {
+                    loud.setEnabled(false);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "fx flat", t);
+            }
+            sHead = 1.0f;
+            try {
+                if (player != null) {
+                    player.setVolume(volMul());
+                }
+            } catch (Throwable ignore) {
+            }
+            return;
+        }
         float top = 0f;
         try {
             if (eq != null) {
@@ -601,7 +650,7 @@ public final class PlaybackService extends Service {
                     float db = 0f;
                     if (sFxBass) {
                         if (hz <= 110f) {
-                            db += 2.68f * fxCurve(pct);            // v24.4: +3 % over v24.3 (2.6) up to 60 %; above 60 % it climbs steeply so 110 % is a heavy, felt bass
+                            db += 5.6f * fxCurve(pct);            // v24.4: +3 % over v24.3 (2.6) up to 60 %; above 60 % it climbs steeply so 110 % is a heavy, felt bass
                         }
                         float k = Math.min(1f, pct / 0.6f);
                         if (hz > 110f && hz <= 450f) {
@@ -615,6 +664,23 @@ public final class PlaybackService extends Service {
                         } else if (hz > 7000f) {
                             db -= 0.3f * k;
                         }
+                    }
+                    if (!sFxBass) {                                 // v25: Bass boost OFF = still a little deeper + the sharp highs tamed
+                        if (hz <= 110f) {
+                            db += 4.5f;
+                        }
+                    }
+                    /* v25.1: the "tune" (lead / synth) was too loud and piercing -> 1.2-9 kHz is lowered in BOTH modes */
+                    if (hz >= 1000f && hz < 1800f) {
+                        db -= 1.5f;
+                    } else if (hz >= 1800f && hz <= 3200f) {
+                        db -= 4.0f;
+                    } else if (hz > 3200f && hz <= 4500f) {
+                        db -= 6.0f;
+                    } else if (hz > 4500f && hz <= 7000f) {
+                        db -= 5.5f;
+                    } else if (hz > 7000f) {
+                        db -= 3.5f;
                     }
                     if (sFxClear) {                                 // the singer comes to the front (same time as the bass, only clearer)
                         if (hz >= 700f && hz < 1500f) {
@@ -638,7 +704,7 @@ public final class PlaybackService extends Service {
         }
         try {
             if (bass != null) {
-                int st = sFxBass ? fxStrength(sFxPct) : 0;   // v24.4: +3 % up to 60 %, then a steep rise (110 % = strong sub-bass)
+                int st = sFxBass ? fxStrength(sFxPct) : 260;   // v25: OFF still keeps a light low end (140) so the headphones feel a little thump   // v24.4: +3 % up to 60 %, then a steep rise (110 % = strong sub-bass)
                 bass.setStrength((short) st);
                 bass.setEnabled(st > 0);
             }
@@ -659,7 +725,7 @@ public final class PlaybackService extends Service {
         }
         try {
             if (player != null) {
-                player.setVolume(sVol * sHead * Math.min(1f, sFxLevel / 100f) * SOUND_TRIM);
+                player.setVolume(volMul());
             }
         } catch (Throwable ignore) {
         }
