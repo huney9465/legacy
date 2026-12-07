@@ -1293,7 +1293,7 @@ async function apEdit(body, again) { try { await api('/api/app/auto-playlists/' 
    asks for a bigger pool (+ one search made from their own language/mood), scores every candidate and queues the best 14,
    never more than 2 in a row of one artist. Everything is computed on the phone. */
 const TL = {
-  pa: /\b(punjabi|jatt|jatti|sidhu|moosewala|moose wala|diljit|dosanjh|aujla|dhillon|sandhu|gurdas|babbu|bhangra|pind|gabru|yaarian|shubh|gippy|ammy virk|jassie|sharry|nimrat|jazzy b|harrdy|ninja|himmat|jass manak|amrit maan|navaan|kaka)\b/,
+  pa: /\b(punjabi|jatt|jatti|sidhu|moosewala|moose wala|diljit|dosanjh|aujla|dhillon|sandhu|gurdas|babbu|bhangra|pind|gabru|yaarian|shubh|gippy|ammy virk|jassie|sharry|nimrat|jazzy b|harrdy|ninja|himmat|jass manak|amrit maan|navaan|kaka|riar saab|malkit singh|sukhbir|daler mehndi|hans raj hans|manmohan waris|kuldeep manak|surjit bindrakhia|gurdas maan|amrinder gill|karan aujla|ap dhillon|mankirt|kulwinder billa|ranjit bawa|sharry mann|tarsem jassar|simiran kaur|asees|naal|tenu|tainu|kudi|kuri|munda|munde|sohni|sohneya|rabba|ranjha|jindri|balle|gur nalo)\b/,
   bh: /\b(bhojpuri|pawan singh|khesari|dinesh lal|neelkamal)\b/, hr: /\b(haryanvi|sapna chaudhary|renuka panwar|masoom sharma)\b/,
   ta: /\b(tamil|anirudh|ar rahman|yuvan|kollywood)\b/, te: /\b(telugu|tollywood|devi sri|thaman)\b/, ml: /\b(malayalam|mollywood)\b/,
   mr: /\b(marathi|ajay atul)\b/, bn: /\b(bengali|bangla)\b/, gu: /\b(gujarati|garba)\b/,
@@ -4174,8 +4174,9 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
   ev('open', { extra: (NAT ? 'apk v' : 'web app v') + CV });
   if (NAT) { const ex = $('.np-ex'); if (ex) ex.insertAdjacentHTML('afterbegin', '<button class="ib" data-a="speed" id="np-speed" aria-label="Playback speed">1x</button>'); applySpeed() }
   await Promise.race([syncDown(), new Promise(r => setTimeout(r, 2500))]);
-  route(); poll(); restoreLast();
-  try { lmListenBoot() } catch (e) {}   // v25.15: a song remembered by the Discord 'Play on Legacy Music' button starts by itself
+  route(); poll(); const rl0 = restoreLast(); window.__lmReady = true;
+  if (window.__lmPend) { const p0 = window.__lmPend; window.__lmPend = null; Promise.resolve(rl0).catch(() => {}).then(() => lmListenPlay(p0[0], p0[1], p0[2])) }
+  else try { lmListenBoot() } catch (e) {}   // v25.15: a song remembered by the Discord 'Play on Legacy Music' button starts by itself
   /* v23.8-fix5: measure the real internet speed (Mbps) a few seconds after the app is up, then at
      most every 15 min, and again whenever the connection changes. The result picks the audio quality. */
   setTimeout(() => { try { aqProbe() } catch (e) {} }, 6000);
@@ -4201,6 +4202,7 @@ function lmListenTrack(id, t, a) {
 }
 function lmListenPlay(id, t, a) {
   if (!/^[\w-]{11}$/.test(id || '')) return false;
+  if (!window.__lmReady) { window.__lmPend = [id, t, a]; return true }   // v25.16: link opened while the app was still starting (cold start from a Discord / website link): play it as soon as the app is up
   if (mode() !== 'phone') { toast('Turn on phone playback to play this song here'); return false }
   const tr = lmListenTrack(id, t, a);
   S.queue = [tr]; S.qi = 0; S.orig = null; S.shuf = false; ALB_Q = null; ALB_NEXT = false;
