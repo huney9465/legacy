@@ -37,7 +37,15 @@ import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.CacheWriter;
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
+import androidx.media3.datasource.cache.SimpleCache;
+import java.io.File;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -140,6 +148,22 @@ public final class PlaybackService extends Service {
     private static final String EMPTY_SNAP = "{\"s\":1,\"pw\":0,\"p\":0,\"d\":-1,\"b\":0,\"u\":\"\",\"nx\":\"\",\"er\":\"\"";
     private ExoPlayer player;
     private android.media.audiofx.BassBoost bass;
+    private android.media.audiofx.Equalizer eq;
+    /* v24.2 SOUND: set by the page (bridge plFx). bass on/off, bass power 0-110 %, clear voice. */
+    private static volatile boolean sFxBass = true;
+    private static volatile boolean sFxClear = true;
+    private static volatile int sFxPct = 60;
+    private static volatile int sFxLevel = 60;   // fixed output level (about -4.4 dB): the phone at full volume still lets you hear people around you
+    private android.media.audiofx.LoudnessEnhancer loud;
+    private static volatile float sHead = 1.0f;
+    /* v24.3: the volume setting stays 60 (untouched); the song plays as if it were 64 (+6.7 %, about +0.56 dB). */
+    private static final float SOUND_TRIM = 64f / 60f;
+    /* v24.2 SONG CACHE: every song that plays is kept on the phone (LRU, 256 MB); the NEXT song is downloaded into the same cache while this one plays. */
+    private static SimpleCache sCache;
+    private static CacheDataSource.Factory sCacheFactory;
+    private final ExecutorService preEx = Executors.newSingleThreadExecutor();
+    private volatile CacheWriter preW;
+    private volatile String preKey = "";
     private boolean ready = false;
     private boolean metaSent = false;
     private boolean kickPending = false;
@@ -160,7 +184,16 @@ public final class PlaybackService extends Service {
         if (ctx == null || op == null) {
             return;
         }
-        if ("vol".equals(op)) {
+        if ("fx".equals(op)) {
+            try {
+                String[] f = (a == null ? "" : a).split(",");
+                sFxBass = f.length > 0 && "1".equals(f[0].trim());
+                sFxPct = Math.max(0, Math.min(110, Integer.parseInt(f.length > 1 ? f[1].trim() : "60")));
+                sFxClear = f.length > 2 && "1".equals(f[2].trim());
+            } catch (Throwable t) {
+                Log.w(TAG, "fx parse", t);
+            }
+        } else if ("vol".equals(op)) {
             sVol = (float) Math.max(0.0, Math.min(1.0, n));
         } else if ("rate".equals(op)) {
             sRate = (float) (n > 0 ? n : 1.0);
@@ -264,9 +297,11 @@ public final class PlaybackService extends Service {
                 if (player != null) {
                     player.seekTo((long) Math.max(0.0, n));
                 }
+            } else if ("fx".equals(op)) {
+                applyFx();
             } else if ("vol".equals(op)) {
                 if (player != null) {
-                    player.setVolume(sVol);
+                    player.setVolume(sVol * sHead * Math.min(1f, sFxLevel / 100f) * SOUND_TRIM);
                 }
             } else if ("rate".equals(op)) {
                 if (player != null) {
@@ -292,6 +327,17 @@ public final class PlaybackService extends Service {
                 .setConnectTimeoutMs(12000)
                 .setReadTimeoutMs(20000)
                 .setAllowCrossProtocolRedirects(true);
+        DataSource.Factory dsf = http;
+        try {
+            if (sCache == null) {
+                sCache = new SimpleCache(new File(getCacheDir(), "lm-songs"), new LeastRecentlyUsedCacheEvictor(256L * 1024L * 1024L), new StandaloneDatabaseProvider(this));
+            }
+            sCacheFactory = new CacheDataSource.Factory().setCache(sCache).setUpstreamDataSourceFactory(http).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+            dsf = sCacheFactory;
+        } catch (Throwable t) {
+            Log.w(TAG, "song cache not available", t);
+            sCacheFactory = null;
+        }
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(30000, 90000, 500, 2000)   // a big buffer ahead = a game can take the CPU for a while and the song still plays
                 .build();
@@ -300,13 +346,13 @@ public final class PlaybackService extends Service {
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build();
         player = new ExoPlayer.Builder(this)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(http))
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(dsf))
                 .setLoadControl(loadControl)
                 .setAudioAttributes(attrs, true)
                 .setHandleAudioBecomingNoisy(true)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build();
-        player.setVolume(sVol);
+        player.setVolume(sVol * sHead * Math.min(1f, sFxLevel / 100f) * SOUND_TRIM);
         player.setPlaybackSpeed(sRate);
         player.addListener(new Player.Listener() {
             @Override
@@ -332,6 +378,12 @@ public final class PlaybackService extends Service {
             public void onPlayerError(PlaybackException error) {
                 String m = error == null ? "error" : (error.getErrorCodeName() + ": " + error.getMessage());
                 plErr = m == null ? "error" : m;
+                try {
+                    if (sCache != null && player != null && player.getCurrentMediaItem() != null) {
+                        sCache.removeResource(cacheKey(player.getCurrentMediaItem().mediaId));   // never keep a song that failed to play
+                    }
+                } catch (Throwable ignore) {
+                }
                 addEv("error");
                 plSnap();
             }
@@ -358,14 +410,7 @@ public final class PlaybackService extends Service {
                 }
             }
         });
-        try {   // slight bass boost for everyone (the old WebView sound chain is not used any more)
-            bass = new android.media.audiofx.BassBoost(0, player.getAudioSessionId());
-            bass.setStrength((short) 250);
-            bass.setEnabled(true);
-        } catch (Throwable t) {
-            Log.w(TAG, "bass boost not available", t);
-            bass = null;
-        }
+        setupFx();
         main.removeCallbacks(plTick);
         main.postDelayed(plTick, 400);
         Log.i(TAG, "ExoPlayer created");
@@ -423,7 +468,7 @@ public final class PlaybackService extends Service {
             }
             return;
         }
-        MediaItem item = new MediaItem.Builder().setUri(url).setMediaId(url).build();
+        MediaItem item = new MediaItem.Builder().setUri(url).setMediaId(url).setCustomCacheKey(cacheKey(url)).build();
         metaSent = false;
         player.setMediaItem(item, start);
         player.prepare();
@@ -461,8 +506,162 @@ public final class PlaybackService extends Service {
         for (int i = keep; i < want.size(); i++) {
             String u = want.get(i);
             if (!u.equals(curId)) {
-                player.addMediaItem(new MediaItem.Builder().setUri(u).setMediaId(u).build());
+                player.addMediaItem(new MediaItem.Builder().setUri(u).setMediaId(u).setCustomCacheKey(cacheKey(u)).build());
             }
+        }
+        prefetch(want.size() > 0 ? want.get(0) : "");
+    }
+
+    /** Same song = same key, whatever the login / app-version part of the url is. */
+    private static String cacheKey(String url) {
+        String k = url == null ? "" : url;
+        k = k.replaceAll("([?&])(mt|av)=[^&]*&?", "$1");
+        while (k.endsWith("&") || k.endsWith("?")) {
+            k = k.substring(0, k.length() - 1);
+        }
+        int i = k.indexOf("/api/");
+        return "lm:" + (i >= 0 ? k.substring(i) : k);
+    }
+
+    /** Downloads the NEXT song into the cache (one at a time, in the background) so it starts instantly and uses no internet when played again. */
+    private void prefetch(final String url) {
+        final CacheDataSource.Factory f = sCacheFactory;
+        if (f == null || url == null || url.length() == 0) {
+            return;
+        }
+        final String key = cacheKey(url);
+        if (key.equals(preKey)) {
+            return;
+        }
+        try {
+            CacheWriter old = preW;
+            if (old != null) {
+                old.cancel();
+            }
+        } catch (Throwable ignore) {
+        }
+        preKey = key;
+        preEx.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (!key.equals(preKey)) {
+                    return;
+                }
+                try {
+                    DataSpec spec = new DataSpec.Builder().setUri(url).setKey(key).build();
+                    CacheWriter w = new CacheWriter(f.createDataSource(), spec, null, null);
+                    preW = w;
+                    w.cache();
+                } catch (Throwable t) {
+                    Log.w(TAG, "prefetch stopped", t);
+                }
+            }
+        });
+    }
+
+    private void setupFx() {
+        int sid = player.getAudioSessionId();
+        try {
+            bass = new android.media.audiofx.BassBoost(0, sid);
+        } catch (Throwable t) {
+            Log.w(TAG, "bass boost not available", t);
+            bass = null;
+        }
+        try {
+            eq = new android.media.audiofx.Equalizer(0, sid);
+            eq.setEnabled(true);
+        } catch (Throwable t) {
+            Log.w(TAG, "equalizer not available", t);
+            eq = null;
+        }
+        applyFx();
+    }
+
+    /** v24.4: bass power curve. 0-60 % is the same shape as before (x1.03); 60-110 % rises about 2.8x faster. */
+    private static float fxCurve(float pct) {
+        return pct <= 0.6f ? pct : 0.6f + (pct - 0.6f) * 2.8f;
+    }
+
+    /** v24.4: BassBoost strength (0-1000). 60 % -> 105 (v24.3 was 102), 110 % -> 700. */
+    private static int fxStrength(int p) {
+        float st = p <= 60 ? p * 1.75f : 105f + (p - 60) * 11.9f;
+        return Math.max(0, Math.min(1000, Math.round(st)));
+    }
+
+    /** Deep bass stays low and in the background (60-250 Hz up, low-mud down), the voice (0.7-3 kHz) comes forward, 3-7 kHz is never pushed (not sharp). */
+    private void applyFx() {
+        float top = 0f;
+        try {
+            if (eq != null) {
+                short n = eq.getNumberOfBands();
+                short[] r = eq.getBandLevelRange();
+                float pct = sFxPct / 100f;
+                for (short i = 0; i < n; i++) {
+                    float hz = eq.getCenterFreq(i) / 1000f;
+                    float db = 0f;
+                    if (sFxBass) {
+                        if (hz <= 110f) {
+                            db += 2.68f * fxCurve(pct);            // v24.4: +3 % over v24.3 (2.6) up to 60 %; above 60 % it climbs steeply so 110 % is a heavy, felt bass
+                        }
+                        float k = Math.min(1f, pct / 0.6f);
+                        if (hz > 110f && hz <= 450f) {
+                            db -= 1.5f * k;                         // no "beep" in the bass, only a deep dum-dum                         // clears the space between bass and voice (no mud)
+                        } else if (hz >= 700f && hz < 1500f) {
+                            db -= 0.7f * k;
+                        } else if (hz >= 1500f && hz <= 3200f) {
+                            db -= 0.2f * k;
+                        } else if (hz > 4500f && hz <= 7000f) {
+                            db -= 1.3f * k;                         // never sharp, relaxing
+                        } else if (hz > 7000f) {
+                            db -= 0.3f * k;
+                        }
+                    }
+                    if (sFxClear) {                                 // the singer comes to the front (same time as the bass, only clearer)
+                        if (hz >= 700f && hz < 1500f) {
+                            db += 1.25f;   // v24.3: voice a little more (about +1-2 % with the lower bass headroom)
+                        } else if (hz >= 1500f && hz <= 3200f) {
+                            db += 1.6f;
+                        } else if (hz > 3200f && hz <= 4500f) {
+                            db += 0.55f;
+                        }
+                    }
+                    if (db > top) {
+                        top = db;
+                    }
+                    int mb = Math.max(r[0], Math.min(r[1], Math.round(db * 100f)));
+                    eq.setBandLevel(i, (short) mb);
+                }
+                eq.setEnabled(true);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "equalizer", t);
+        }
+        try {
+            if (bass != null) {
+                int st = sFxBass ? fxStrength(sFxPct) : 0;   // v24.4: +3 % up to 60 %, then a steep rise (110 % = strong sub-bass)
+                bass.setStrength((short) st);
+                bass.setEnabled(st > 0);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "bass boost", t);
+        }
+        sHead = (float) Math.pow(10.0, -Math.min(top, 9f) * 0.6 / 20.0);   // headroom so the boost never clips
+        try {   // Song volume: 80-100 % = quieter (relaxing), above 100 % = a little extra gain
+            if (loud == null && player != null) {
+                loud = new android.media.audiofx.LoudnessEnhancer(player.getAudioSessionId());
+            }
+            if (loud != null) {
+                loud.setTargetGain(Math.round(Math.max(0, sFxLevel - 100) * 30f));
+                loud.setEnabled(sFxLevel > 100);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "loudness", t);
+        }
+        try {
+            if (player != null) {
+                player.setVolume(sVol * sHead * Math.min(1f, sFxLevel / 100f) * SOUND_TRIM);
+            }
+        } catch (Throwable ignore) {
         }
     }
 
@@ -502,6 +701,22 @@ public final class PlaybackService extends Service {
             Log.w(TAG, "bass release", t);
         }
         bass = null;
+        try {
+            if (eq != null) {
+                eq.release();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "eq release", t);
+        }
+        eq = null;
+        try {
+            if (loud != null) {
+                loud.release();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "loud release", t);
+        }
+        loud = null;
         try {
             if (player != null) {
                 player.release();
@@ -1345,6 +1560,7 @@ public final class PlaybackService extends Service {
         }
         this.session = null;
         this.artPool.shutdownNow();
+        preEx.shutdownNow();
         sInst = null;
         super.onDestroy();
     }
