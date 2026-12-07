@@ -192,6 +192,11 @@ public final class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void plFx(int bass, int pct, int clear, int level) {
+            PlaybackService.pl(pctx(), "fx", bass + "," + pct + "," + clear + "," + level, 0);
+        }
+
+        @JavascriptInterface
         public void plRate(double r) {
             PlaybackService.pl(pctx(), "rate", "", r);
         }
