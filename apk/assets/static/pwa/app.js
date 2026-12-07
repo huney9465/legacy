@@ -391,7 +391,7 @@ async function api(p, o = {}) {
   let r;
   try { r = await fetch(U(p), { method: o.method || 'GET', credentials: NAT ? 'omit' : 'same-origin', headers: { ...(o.body ? { 'Content-Type': 'application/json' } : {}), ...(TOK ? { Authorization: 'Bearer ' + TOK } : { 'X-LM-Platform': 'pwa' }) }, body: o.body ? JSON.stringify(o.body) : undefined }) }
   catch (e) { throw Object.assign(new Error("You're offline"), { offline: true }) }
-  if (r.status === 401) { if (NAT) showLogin('Your login expired. Please log in again.'); else location.href = '/auth/login?next=/app'; throw new Error('Log in first') }
+  if (r.status === 401) { if (NAT && !(document.body.classList.contains('lg') && !TOK)) showLogin('Your login expired. Please log in again.'); else location.href = '/auth/login?next=/app'; throw new Error('Log in first') }
   let j = null; try { j = await r.json() } catch (e) {}
   if (r.status === 426) { showUpdate({ update_required: true, notes: j && j.detail }); throw Object.assign(new Error('Update required'), { status: 426 }) }
   if (!r.ok) throw Object.assign(new Error((j && j.detail) || 'Something went wrong (' + r.status + ')'), { status: r.status });
@@ -1160,9 +1160,10 @@ async function startPhone(byUser, back) {
   // push to recently played — only when user explicitly chose this song
   rpPush('song', { title: t.title, author: t.author, uri: t.uri, thumbnail: art(t) }, !!byUser);
   const h = jget('lm-hist', []); h.unshift({ a: t.author, t: t.title }); store.set('lm-hist', JSON.stringify(h.slice(0, 30)));
+  playedAdd(t); apCount(t, my);   // v24.3: never repeat in autoplay + count a real listen (30 s) for the auto playlists
   ui();
   saveLast(true); setTimeout(() => { if (my === PT) preloadNext() }, 800);   // the next song starts loading right away
-  if (S.queue.length - S.qi <= 4) moreLikeThis();   // v24: always keep at least 4 songs ready in 'Up next'
+  if (S.queue.length - S.qi <= 6) moreLikeThis();   // v24.3: keep at least 6 songs ready in 'Up next' (was 4)
 }
 let loadingMore = false, failRun = 0, lastMoreMs = 0;
 // FIX: minimum gap between moreLikeThis calls (10 s) to prevent spam when the app fires it rapidly
@@ -1245,7 +1246,114 @@ function rankSearch(list, q, arts) {
 }
 const hideGet = () => jget('lm-hide', []), hideSong = t => { if (!t) return; const h = hideGet(); h.unshift(t.uri || fb(t)); store.set('lm-hide', JSON.stringify(h.slice(0, 300))); toast('Okay, we won\'t play this again') };
 const oneEach = list => { const seen = new Set(), out = []; list.map((x, i) => ({ x, i, s: officialScore(x, '') - i * .4 })).sort((a, b) => b.s - a.s).forEach(e => { const k = songBase(e.x.title); if (k && seen.has(k)) return; seen.add(k); out.push(e) }); return out.sort((a, b) => a.i - b.i).map(e => e.x) };
-async function moreLikeThis() {
+/* v24.3: SONGS ALREADY PLAYED (kept on the phone, newest 400): autoplay never brings one of them (or another upload of it) back */
+const PLAYED = { u: new Set(jget('lm-played-u', [])), k: new Set(jget('lm-played-k', [])) };
+function playedAdd(t) {
+  if (!t) return;
+  try {
+    const y = ytId(t), k = songBase(t.title);
+    if (t.uri) PLAYED.u.add(t.uri); if (y) PLAYED.u.add(y); if (k) PLAYED.k.add(k);
+    for (const st of [PLAYED.u, PLAYED.k]) while (st.size > 400) st.delete(st.values().next().value);
+    store.set('lm-played-u', JSON.stringify([...PLAYED.u])); store.set('lm-played-k', JSON.stringify([...PLAYED.k]));
+  } catch (e) {}
+}
+function playedHas(x) {
+  const y = ytId(x), k = songBase(x.title);
+  return !!((x.uri && PLAYED.u.has(x.uri)) || (y && PLAYED.u.has(y)) || (k && k.length > 2 && PLAYED.k.has(k)));
+}
+/* next() found no song ready: ask again (also right after the 10 s pause) instead of jumping back to the first song of the queue */
+async function moreForce() {
+  for (let n = 0; n < 4; n++) {
+    let w = 0; while (loadingMore && w++ < 40) await sleepMs(250);
+    lastMoreMs = 0;
+    if (await moreLikeThis(n >= 2)) return true;
+    await sleepMs(500);
+  }
+  return false;
+}
+/* ───────── v24.3 AUTO PLAYLISTS: Legacy Cloud makes the public "Top ..." playlists by itself (server: auto_playlists.py) ───────── */
+function apCount(t, my) {   // a song that really played for 30 s counts as one listen
+  setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; const v = ytId(t); if (!v) return;
+    api('/api/app/played', { method: 'POST', body: { v, title: t.title || '', author: t.author || '', thumbnail: t.thumbnail || '', duration: t.duration || 0 } }).catch(() => {}) } catch (e) {} }, 30000);
+}
+const apCards = (list, country) => `<h2>Made for you <small>Top songs${country ? ' in ' + esc(country) : ''}</small></h2><div class="cards">${list.map(p => `<button class="card" data-a="open-ap" data-id="${esc(p.id)}"><span class="cv" style="${bgi(p.cover)}"><b><svg viewBox="0 0 24 24">${PLAY}</svg></b></span><span class="t">${esc(p.name)}${p.hidden ? ' (hidden)' : ''}</span><span class="s">${p.count} songs</span></button>`).join('')}</div>`;
+async function openAp(id) {
+  view.innerHTML = `<button class="btn sm ghost" data-a="pl-back" style="margin:2px 0 8px">‹ Back</button>${skel(6)}`;
+  let d; try { d = await api('/api/app/auto-playlists/' + encodeURIComponent(id)) } catch (e) { return toast(e.message) }
+  L.ap = arr(d.tracks).map(nt); L.apMeta = d; S.ctxName = d.name;
+  const own = !!d.owner, cover = (L.ap[0] && art(L.ap[0])) || '/static/pwa/icon-512.png';
+  view.innerHTML = `<button class="btn sm ghost" data-a="pl-back" style="margin:2px 0 8px">‹ Back</button><div class="hero big"><div class="ban" style="${bgi(cover)}"></div><div class="in"><span class="cv" style="${bgi(cover)}"></span><div><h1>${esc(d.name)}</h1><div class="sub">Made by Legacy Cloud from what people listen to · ${L.ap.length} songs${d.hidden ? ' · hidden' : ''}</div></div></div></div>
+    <div class="actions"><button class="btn" data-a="ap-play">${ic('play', 'fill')} Play</button><button class="btn ghost" data-a="ap-shuf">${ic('shuffle')} Shuffle</button>${own ? `<button class="btn ghost" data-a="ap-rename">${ic('edit')} Rename</button><button class="btn ghost" data-a="ap-vis">${d.hidden ? 'Make public' : 'Hide'}</button>` : ''}</div>`
+    + (L.ap.length ? L.ap.map((x, i) => songRow('ap', i, x, (own ? `<span class="ib more" role="button" data-a="ap-edit" data-i="${i}" aria-label="Owner edit">✎</span>` : '') + moreBtn('ap', i))).join('') : '<div class="empty">Not enough listens yet</div>');
+}
+async function apEdit(body, again) { try { await api('/api/app/auto-playlists/' + encodeURIComponent(L.apMeta.id) + '/edit', { method: 'POST', body }); toast('Saved'); if (again !== false) openAp(L.apMeta.id) } catch (e) { toast(e.message) } }
+/* ───────── v24.4 SMART AUTOPLAY (Premium only) ─────────
+   Normal users: autoplay works exactly as before. Premium: the songs that come next are chosen for the person's language, mood and vibe.
+   It looks at the last ~10 songs (newest count most), the songs skipped in the first 25 s, the time of day and the artists they stay with,
+   asks for a bigger pool (+ one search made from their own language/mood), scores every candidate and queues the best 14,
+   never more than 2 in a row of one artist. Everything is computed on the phone. */
+const TL = {
+  pa: /\b(punjabi|jatt|jatti|sidhu|moosewala|moose wala|diljit|dosanjh|aujla|dhillon|sandhu|gurdas|babbu|bhangra|pind|gabru|yaarian|shubh|gippy|ammy virk|jassie|sharry|nimrat|jazzy b|harrdy|ninja|himmat|jass manak|amrit maan|navaan|kaka)\b/,
+  bh: /\b(bhojpuri|pawan singh|khesari|dinesh lal|neelkamal)\b/, hr: /\b(haryanvi|sapna chaudhary|renuka panwar|masoom sharma)\b/,
+  ta: /\b(tamil|anirudh|ar rahman|yuvan|kollywood)\b/, te: /\b(telugu|tollywood|devi sri|thaman)\b/, ml: /\b(malayalam|mollywood)\b/,
+  mr: /\b(marathi|ajay atul)\b/, bn: /\b(bengali|bangla)\b/, gu: /\b(gujarati|garba)\b/,
+  ko: /\b(kpop|k-pop|korean|bts|blackpink|stray kids)\b/, es: /\b(reggaeton|bad bunny|latino|espanol|spanish)\b/,
+  hi: /\b(hindi|bollywood|arijit|jubin|atif|shreya|sonu nigam|kumar sanu|udit|alka|lata|kishore|rafi|mohit chauhan|neha kakkar|badshah|honey singh|b praak|darshan raval|armaan|pritam|tum|tumhe|dil|pyaar|pyar|ishq|ishk|mohabbat|zindagi|tera|tere|mera|meri|hai|kya|nahi|aaja|kabhi|sanam|sajna|saiyaan|barish)\b/
+};
+const TLN = { pa: 'punjabi', hi: 'hindi', en: 'english', bh: 'bhojpuri', hr: 'haryanvi', ta: 'tamil', te: 'telugu', ml: 'malayalam', mr: 'marathi', bn: 'bengali', gu: 'gujarati', ko: 'korean', es: 'spanish' };
+const TM = {
+  sad: /\b(sad|broken|alone|lonely|judaai|judai|dard|bewafa|bewafaa|tanha|heartbreak|cry|tears|aansu|rona|yaad|miss|alvida|toota|dukh|gham|sorry|lost|hurt|pain)\b/,
+  love: /\b(love|pyaar|pyar|ishq|ishk|mohabbat|romantic|dil|tum|tumhe|tere|sanam|saiyaan|heart|kiss|forever|valentine)\b/,
+  party: /\b(party|dance|dj|club|bhangra|naach|nach|gabru|dhol|beat|drop|bass|groove|nightclub|desi)\b/,
+  chill: /\b(lofi|lo-fi|chill|calm|slow|acoustic|unplugged|soft|relax|sleep|mellow|study|rain|barish|midnight|raat)\b/,
+  hype: /\b(gym|workout|power|beast|hustle|attitude|swag|rap|drill|hip hop|hiphop|savage|legend|boss|gangster|bandook|mafia)\b/,
+  bhakti: /\b(bhajan|aarti|shabad|gurbani|waheguru|krishna|hanuman|shiv|mantra|chalisa|devotional|kirtan|ganesh|durga)\b/
+};
+const tArt = a => String(a || '').toLowerCase().replace(/\s*-\s*topic$/, '').replace(/vevo$/, '').replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim();
+function tLang(t) {
+  const s = String(t.title || '') + ' ' + String(t.author || ''), l = s.toLowerCase();
+  if (/[\u0A00-\u0A7F]/.test(s)) return 'pa'; if (/[\u0900-\u097F]/.test(s)) return 'hi'; if (/[\u0B80-\u0BFF]/.test(s)) return 'ta';
+  if (/[\u0C00-\u0C7F]/.test(s)) return 'te'; if (/[\uAC00-\uD7AF]/.test(s)) return 'ko';
+  for (const k in TL) if (TL[k].test(l)) return k;
+  return 'en';
+}
+function tMood(t) { const l = (String(t.title || '') + ' ' + String(t.author || '')).toLowerCase(), o = {}; for (const k in TM) if (TM[k].test(l)) o[k] = 1; return o }
+function tasteSkip() {
+  const t = S.cur; if (!t || !isPrem() || !(au.currentTime < 25)) return;
+  const l = jget('lm-skip', []); l.unshift({ a: tArt(t.author) }); store.set('lm-skip', JSON.stringify(l.slice(0, 40)));
+}
+function tasteBuild(t) {
+  const raw = S.queue.slice(Math.max(0, S.qi - 7), S.qi + 1).reverse().map(x => ({ title: x.title, author: x.author }))
+    .concat(jget('lm-hist', []).slice(0, 12).map(h => ({ title: h.t, author: h.a })));
+  const seenT = new Set(), rs = []; raw.unshift({ title: t.title, author: t.author });
+  for (const r of raw) { const k = String(r.title || '').toLowerCase(); if (!k || seenT.has(k)) continue; seenT.add(k); rs.push(r); if (rs.length >= 10) break }
+  const P = { lang: {}, mood: {}, art: {}, skipA: {}, lt: 0, mt: 0, at: 0, hour: new Date().getHours(), n: rs.length };
+  rs.forEach((r, i) => { const w = Math.pow(.82, i), L = tLang(r), mv = tMood(r), a = tArt(r.author);
+    P.lang[L] = (P.lang[L] || 0) + w; P.lt += w; P.art[a] = (P.art[a] || 0) + w; P.at += w;
+    for (const k in mv) { P.mood[k] = (P.mood[k] || 0) + w; P.mt += w } });
+  P.mt = P.mt || 1; P.at = P.at || 1; P.lt = P.lt || 1;
+  jget('lm-skip', []).slice(0, 20).forEach(x => { if (x && x.a) P.skipA[x.a] = (P.skipA[x.a] || 0) + 1 });
+  const top = o => Object.keys(o).sort((a, b) => o[b] - o[a])[0] || '';
+  P.topLang = top(P.lang) || 'en'; P.topMood = top(P.mood); return P;
+}
+function tasteScore(c, P) {
+  const L = tLang(c), mv = tMood(c), a = tArt(c.author), lw = (P.lang[L] || 0) / P.lt; let s = 0;
+  s += lw >= .5 ? 4 * lw : (lw > 0 ? 2 * lw : -3);                                  // same language as what they play now
+  let m = 0, mn = 0; for (const k in mv) { m += (P.mood[k] || 0) / P.mt; mn++ } s += mn ? 3 * m / mn : 0;   // same mood / vibe
+  s += Math.min(1.2, ((P.art[a] || 0) / P.at) * 2);                                 // artists they stay with
+  if (P.skipA[a] >= 2) s -= 3; else if (P.skipA[a] === 1) s -= 1;                   // artists they skip
+  const h = P.hour; if ((h >= 23 || h < 5) && mv.chill) s += .8; if (h >= 5 && h < 9 && (mv.bhakti || mv.chill)) s += .6; if (h >= 17 && h < 23 && mv.party) s += .4;
+  const calm = (P.mood.sad || 0) + (P.mood.chill || 0) + (P.mood.love || 0), loud = (P.mood.party || 0) + (P.mood.hype || 0);
+  if (calm > loud * 1.5 && (mv.party || mv.hype)) s -= 1.5; if (loud > calm * 1.5 && (mv.sad || mv.chill)) s -= 1.5;   // no sudden mood jump
+  if (c.duration && (c.duration < 90000 || c.duration > 540000)) s -= 2;            // not a clip, not a 1-hour mix
+  return s;
+}
+function tasteRank(list, P, t) {
+  const sc = list.map((c, i) => ({ c, s: tasteScore(c, P) - i * .01 })).sort((x, y) => y.s - x.s), out = [], cnt = {}; cnt[tArt(t.author)] = 1;
+  for (const o of sc) { const a = tArt(o.c.author); if ((cnt[a] || 0) >= 2) continue; cnt[a] = (cnt[a] || 0) + 1; out.push(o.c) }
+  return out;
+}
+async function moreLikeThis(wide) {
   if (albOnly()) return false;   // v25.5: album mode - nothing from outside the album
   if (!netFree()) return false;  // v23.8-fix4: the playing song keeps the connection until it is buffered
   // FIX: cooldown to prevent autoplay from spamming the queue with unrelated/repeated songs
@@ -1256,21 +1364,33 @@ async function moreLikeThis() {
     const t = S.cur || S.queue[S.qi] || {}; if (!t.title && !t.author) return false;
     const seen = new Set(S.queue.map(x => x.uri || fb(x)));
     const seenTitles = new Set(S.queue.map(x => x.title || '').concat(jget('lm-hist', []).map(h => h.t || '')).concat([t.title || '']));
-    const ids = S.queue.map(x => ytId(x)).filter(Boolean).slice(-40).join(',');
+    const ids = [...new Set(S.queue.map(x => ytId(x)).filter(Boolean).concat([...PLAYED.u].filter(x => /^[\w-]{11}$/.test(x))))].slice(-60).join(',');
     const keep = x => {
       if (seen.has(x.uri || fb(x))) return false;
       if (isFakeSong(x, t.title)) return false;
       if (hideGet().includes(x.uri || fb(x))) return false;
       if (isDupTitle(x, seenTitles)) return false;
+      if (playedHas(x)) return false;   // v24.3: played before = never again
       return true;
     };
     let fresh = [];
     try {   // same language + mood + vibe, like YouTube radio / the Discord bot's autoplay
-      const d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: '14', av: CV }));
-      fresh = oneEach(arr(d.songs).map(nt).filter(keep)).slice(0, 14);
+      const prem = isPrem();   // v24.4: Premium = smart autoplay (language + mood + vibe), everyone else = the same as before
+      const d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: prem ? '30' : '14', av: CV }));
+      fresh = oneEach(arr(d.songs).map(nt).filter(keep));
+      if (prem) {
+        try {
+          const P = tasteBuild(t), ln = TLN[P.topLang] || '', mn = P.topMood === 'bhakti' ? 'devotional' : P.topMood === 'hype' ? 'rap' : P.topMood;
+          const d2 = await api('/api/music/search?query=' + encodeURIComponent((mn ? `${ln} ${mn} songs` : `latest ${ln} songs`).trim()));
+          const have = new Set(fresh.map(x => x.uri || fb(x)));
+          fresh = fresh.concat(oneEach(arr(d2.songs).map(nt).filter(keep)).filter(x => !have.has(x.uri || fb(x))));
+          fresh = tasteRank(fresh, P, t);
+        } catch (e) {}
+      }
+      fresh = fresh.slice(0, 14);
     } catch (e) {}
     if (!fresh.length) {   // older server: search for the SONG itself (never for the trending / search page it was opened from)
-      for (const qq of [`${t.title} ${t.author}`, `${t.author} songs`]) {
+      for (const qq of (wide ? [`${t.author} best songs`, `${t.author} new songs`, `top songs like ${t.title}`, `${t.title}`] : [`${t.title} ${t.author}`, `${t.author} songs`, `${t.author} hits`])) {
         if (!qq.trim()) continue;
         const d = await api('/api/music/search?query=' + encodeURIComponent(qq.trim()));
         fresh = oneEach(arr(d.songs).map(nt).filter(keep)).slice(0, 12);
@@ -1315,14 +1435,15 @@ const act = {  toggle() { if (mode() === 'phone') { if (!S.cur) return; if (au.p
   async next(auto) {
     if (mode() !== 'phone') return ctl('skip');
     if (auto !== true) holdStart();
+    if (auto !== true) { try { tasteSkip() } catch (e) {} }   // v24.4: a manual skip in the first 25 s = "not this" (Premium smart autoplay)
     if (auto === true && S.rep === 'one') { au.currentTime = 0; au.play(); return }
     // FIX: skip/next inside a queue is NOT a user song-selection — don't add to RP
     if (S.qi + 1 < S.queue.length) { S.qi++; startPhone(false) }
     else if (S.rep === 'all' && S.queue.length) { S.qi = 0; startPhone(false) }
-    else if (S.auto && navigator.onLine && await moreLikeThis()) { S.qi++; startPhone(false) }
+    else if (S.auto && navigator.onLine && await moreForce()) { S.qi++; startPhone(false) }   // v24.3: no jump back to the first song
     else if (albOnly() && S.rep !== 'all') { userPaused = true; au.pause(); toast('Album finished') }
-    else if (S.queue.length > 1) { S.qi = 0; startPhone(false) }
-    else { userPaused = true; au.pause(); toast('End of queue') }
+    else if (S.queue.length > 1 && (!S.auto || !navigator.onLine)) { S.qi = 0; startPhone(false) }
+    else { userPaused = true; au.pause(); toast(S.auto && navigator.onLine ? 'No new songs found right now - tap next again' : 'End of queue') }
   },
   prev() {
     if (mode() !== 'phone') return ctl('previous');
@@ -2116,8 +2237,8 @@ async function home() {
   const my = RT;
   view.innerHTML = `<h1>${greet()}, ${esc(S.me.username)}</h1><div id="h1">${skel(3)}</div>`;
   if (S.offline) return downloads(true);
-  const [rec, trend, pls, mine, saved, appc, chart] = await Promise.allSettled([api('/api/me/recent?limit=12'), api('/api/explore/songs?limit=20'), api('/api/explore/playlists?limit=60'),
-    api('/api/playlists'), api('/api/app/saved'), api('/api/app/app-playlists'), NAT ? api('/api/app/charts') : Promise.resolve(null)]);
+  const [rec, trend, pls, mine, saved, appc, chart, aplR] = await Promise.allSettled([api('/api/me/recent?limit=12'), api('/api/explore/songs?limit=20'), api('/api/explore/playlists?limit=60'),
+    api('/api/playlists'), api('/api/app/saved'), api('/api/app/app-playlists'), NAT ? api('/api/app/charts') : Promise.resolve(null), api('/api/app/auto-playlists')]);
   if (my !== RT) return;
   const v = x => x.status === 'fulfilled' ? x.value : null;
   const r = arr(v(rec)), t = arr(v(trend)), pub = arr(v(pls)), my_ = arr(v(mine)), codes = ((v(saved) || {}).codes || []), appSet = new Set(((v(appc) || {}).codes || []));
@@ -2140,6 +2261,7 @@ async function home() {
   if (rp.length) h += rpCards(rp);
   const fa = artistsGet(); if (fa.length) h += `<h2>Your artists <small data-go="you">See all</small></h2>${artistCards(fa.slice(0, 20))}`;
   if (my_.length) h += `<h2>Your playlists <small data-go="library">See all</small></h2>${plCards(my_.slice(0, 12))}`;
+  { const ap = v(aplR) || {}, apl = arr(ap.playlists); if (apl.length) h += apCards(apl, ap.country) }   // v24.3: auto playlists of your country / state
   /* v23.1: Top playlists — the most played / most viewed public playlists, right under "Your playlists"
      and before "Listen again". Sorted by plays, then views, then track count; duplicates removed. */
   const topSrc = [...pub, ...(ch && arr(ch.weekly_trending) ? arr(ch.weekly_trending) : [])];
@@ -2632,7 +2754,9 @@ async function you() {
   <div class="box prem"><h3>${ic('crown', 'gold')} Premium</h3>${isPrem() ? '<span class="sub">You have Premium. Thank you!</span><div id="prem-exp" class="sub"></div>' : '<span class="sub">Create playlists, collaborative playlists, download songs and get the Premium tick.</span>'}
   <ul class="perks"><li>Create & edit playlists</li><li>Collaborative playlists with friends</li><li>Download songs, listen offline</li><li>Lock playlists, covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li><li>Public playlists stay public</li></ul>${isPrem() ? '' : '<div class="actions"><button class="btn" data-a="get-premium">Get Premium</button></div>'}</div>
   <div class="box"><h3>Look & feel</h3><div class="seg" id="themes">${[['auto', 'Auto'], ['dark', 'Dark'], ['light', 'White'], ['amoled', 'AMOLED']].map(([k, n]) => `<button data-a="theme" data-k="${k}" class="${th === k ? 'on' : ''}">${n}</button>`).join('')}</div>
-    <div class="setrow" data-a="set-bass"><div>Bass boost<div class="sub">Deep, punchy bass. Off = natural bass of the song. Premium also gets cleaner sound</div></div>${sw(store.get('lm-bass') === '1')}</div>
+    <div class="setrow" data-a="set-bass"><div>Bass boost<div class="sub">${NATAU ? 'Deep bass stays in the background, the voice stays in front.' : 'Deep, punchy bass. Off = natural bass of the song. Premium also gets cleaner sound'}</div></div>${sw(NATAU ? fxBass() : store.get('lm-bass') === '1')}</div>
+    ${NATAU ? `<div class="setrow" id="fx-bprow"><div>Bass power<div class="sub"><b id="fx-bpv">${fxPct()}%</b> &nbsp;110% = full power</div></div><input id="fx-bp" type="range" min="0" max="110" step="5" value="${fxPct()}" style="width:46%;accent-color:#7c6cff"></div>
+    <div class="setrow" data-a="set-clear"><div>Clear voice<div class="sub">Makes the singer clearer in the song (not sharp).</div></div>${sw(fxClear())}</div>` : ''}
     <div class="setrow" data-a="set-duck"><div>Auto volume (game mode)<div class="sub">Music drops to 35% when you switch to a game or another app, and comes back when you return. Never stops.</div></div>${sw(store.get('lm-duck2') === '1')}</div>
     <div class="setrow" data-a="set-haptic"><div>Vibration feedback</div>${sw(S.haptic)}</div>
     <div class="setrow"><div>Data saver<div class="sub">Automatic - turns on by itself on a slow / 2G / data-saver connection (lower sound quality, small covers) and off again when the network is good.</div></div><span style="font-weight:700;opacity:.7;font-size:13px">${dsOn() ? 'ON' : 'OFF'}</span></div>
@@ -2686,8 +2810,8 @@ function goPrev(fromLock) { act.prev() }
 
 /* panel: UP NEXT / LYRICS / RELATED */
 function panHead() { const t = S.cur; if (!t) return; $('#pan-th').style.backgroundImage = `url('${art(t)}')`; $('#pan-t').textContent = t.title || ''; $('#pan-s').textContent = t.author || '' }
-function panOpen(k) { if (!S.cur) return; PAN.open = true; const p = $('#np-pan'); p.classList.add('on'); p.setAttribute('aria-hidden', 'false'); try { if (!(history.state && history.state.pan)) history.pushState({ np: 1, pan: 1 }, '') } catch (e) {} panHead(); panTab(k || PAN.tab) }
-function panHide() { PAN.open = false; const p = $('#np-pan'); p.classList.remove('on'); p.setAttribute('aria-hidden', 'true') }
+function panOpen(k) { if (!S.cur) return; PAN.open = true; try { const n = $('#np'); n.scrollTop = 0; n.classList.add('panlock') } catch (e) {} const p = $('#np-pan'); p.classList.add('on'); p.setAttribute('aria-hidden', 'false'); try { if (!(history.state && history.state.pan)) history.pushState({ np: 1, pan: 1 }, '') } catch (e) {} panHead(); panTab(k || PAN.tab) }
+function panHide() { PAN.open = false; try { $('#np').classList.remove('panlock') } catch (e) {} const p = $('#np-pan'); p.classList.remove('on'); p.setAttribute('aria-hidden', 'true') }
 function panClose() { if (history.state && history.state.pan) history.back(); else panHide() }
 function panTab(k) {
   PAN.tab = k; ['up', 'lyr', 'rel'].forEach((n, i) => { $('#pan-' + n).hidden = n !== k; const b = $('#pan-tabs').children[i]; if (b) b.classList.toggle('on', n === k) });
@@ -2706,7 +2830,7 @@ function lypTick(posMs, force) {
   if (!PAN.open || PAN.tab !== 'lyr' || !LY.lines.length) return;
   const i = lyIdx(posMs); if (i === PAN.lv && !force) return; PAN.lv = i;
   const ps = $('#pan-lyr .lyp-in'); if (!ps) return; let cur = null;
-  for (let k = 0; k < ps.children.length; k++) { const c = ps.children[k]; c.classList.toggle('cur', k === i); c.classList.toggle('past', k < i); if (k === i) cur = c }
+  for (let k = 0; k < ps.children.length; k++) { const c = ps.children[k], d = Math.abs(k - i); c.classList.toggle('cur', k === i); c.classList.toggle('past', k < i); c.classList.toggle('n1', d === 1); c.classList.toggle('n2', d === 2); c.classList.toggle('far', d > 2); c.classList.toggle('fut', k > i); if (k === i) cur = c }
   if (cur) { const b = $('#pan-lyr'); b.scrollTo({ top: cur.offsetTop - b.clientHeight / 2 + cur.offsetHeight / 2, behavior: force ? 'auto' : 'smooth' }) }
 }
 async function relLoad() {
@@ -3076,15 +3200,33 @@ async function lyricsFetch(t) {
   try { return await lyricsFallback(t) } catch (e) {}
   return null;
 }
+/* v24.4: no emoji inside lyrics (text only; the look comes from the animation, not from emoji) */
+const LY_EMO = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}\u{200D}\u{20E3}]/gu;
+const lyNoEmoji = s => String(s || '').replace(LY_EMO, '').replace(/[ \t]{2,}/g, ' ').trim();
+/* v24.4: a song whose text has NO times (or only a part of them) still runs line by line: the lines are spread over the song by their length
+   (the intro is skipped, a blank line = a short pause). The - / + buttons on the lyrics screen can nudge it. */
+function lyEst(plain) {
+  const raw = String(plain || '').split('\n'), rows = []; raw.forEach(x => { const t = x.trim(); if (t) rows.push({ x: t, gap: 0 }); else if (rows.length) rows[rows.length - 1].gap = 1 });
+  if (rows.length < 4) return null;
+  const d0 = S.cur && S.cur.duration ? S.cur.duration / 1000 : (isFinite(au.duration) && au.duration > 0 ? au.duration : 0), dur = d0 > 20 ? d0 : 210;
+  const a = Math.min(14, dur * .07), b = dur - Math.min(10, dur * .05), w = rows.map(r => Math.max(14, r.x.length) + 6 + r.gap * 10), tot = w.reduce((x, y) => x + y, 0);
+  let acc = 0; return rows.map((r, k) => { const t = a + (b - a) * acc / tot; acc += w[k]; return { t: Math.round(t * 100) / 100, x: r.x } });
+}
+function lyReest() { if (!LY.est || !LY.plain) return; const e = lyEst(LY.plain); if (!e || e.length !== LY.lines.length) return; LY.lines = e; LY.idx = -1; LY.vi = -2; PAN.lv = -2; lyvRender(); lypRender() }
+['durationchange', 'loadedmetadata'].forEach(n => au.addEventListener(n, () => { try { lyReest() } catch (e) {} }));
+/* v24.4: every song gets its OWN animation style (6 styles, picked from the song name) */
+function lyAnimSet(key) { let h = 0; for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0; document.documentElement.setAttribute('data-lya', String(h % 6)) }
 function lyApply(d) {
-  LY.lines = (d && d.lines) || []; LY.plain = (d && d.plain) || LY.lines.map(l => l.x).join('\n'); LY.state = (LY.lines.length || LY.plain) ? 'ok' : 'none';
+  if (d) d = { lines: (d.lines || []).map(l => ({ t: l.t, x: lyNoEmoji(l.x) })).filter(l => l.x), plain: String(d.plain || '').split('\n').map(lyNoEmoji).join('\n') };
+  LY.lines = (d && d.lines) || []; LY.plain = (d && d.plain) || LY.lines.map(l => l.x).join('\n'); LY.est = false; if (!LY.lines.length && LY.plain) { const e = lyEst(LY.plain); if (e) { LY.lines = e; LY.est = true } }
+  LY.state = (LY.lines.length || LY.plain) ? 'ok' : 'none';
   LY.idx = -1; LY.vi = -2; LY.adj = +store.get('lm-lyadj:' + LY.key) || 0;
   if (LY.state === 'ok') { $('#np-lcard').hidden = false; lyricsTick(S.cur ? au.currentTime * 1000 : 0, true) }
   lyvRender(); lypRender();
 }
 const lySig = d => ((d && d.lines) || []).slice(0, 4).map(x => x.x).join('|') + ((d && d.lines) || []).length;
 async function lyricsLoad(t) {
-  const key = t.title + '|' + t.author; if (LY.key === key) return; LY.key = key; LY.lines = []; LY.plain = ''; LY.idx = -1; LY.state = 'loading'; LY.adj = 0;
+  const key = t.title + '|' + t.author; if (LY.key === key) return; LY.key = key; lyAnimSet(key); LY.lines = []; LY.plain = ''; LY.idx = -1; LY.state = 'loading'; LY.adj = 0;
   $('#np-lyr').textContent = ''; $('#np-lcard').hidden = true; lyvHead(t); lyvRender();
   if (!navigator.onLine) { LY.state = 'none'; lyvRender(); return }
   let d = lyCache.get(key);
@@ -3118,7 +3260,7 @@ function wordTick() {
   document.querySelectorAll('#lyv-lines p.cur, #pan-lyr p.cur, #np-lines p.cur').forEach(el => {
     if (el._li === undefined) el._li = LY.lines.findIndex(l => String(l.t) === el.dataset.t);
     const i = el._li, W = i >= 0 && lyWordsFor(i); if (!W) return;
-    if (!el._sp) { el.innerHTML = W.words.map(o => `<span class="w">${esc(o.w)}</span>`).join(' '); el._sp = Array.from(el.children) }
+    if (!el._sp) { el.innerHTML = W.words.map((o, k) => `<span class="w" style="--i:${Math.min(k, 9)}">${esc(o.w)}</span>`).join(' '); el._sp = Array.from(el.children) }
     const frac = (now - LY.lines[i].t) / W.sing;
     W.words.forEach((o, k) => { const f = Math.round(Math.max(0, Math.min(1, (frac - o.s) / (o.e - o.s))) * 20) / 20, sp = el._sp[k]; if (sp && sp._q !== f) { sp._q = f; sp.style.setProperty('--f', f) } });
   });
@@ -3172,7 +3314,7 @@ function lyvTick(posMs, force) {
   if (!LY.lines.length) return;
   const i = lyIdx(posMs); if (i === LY.vi && !force) return; LY.vi = i;
   const ps = $('#lyv-lines').children; let cur = null;
-  for (let k = 0; k < ps.length; k++) { const c = ps[k].classList; c.toggle('cur', k === i); c.toggle('past', k < i); if (k === i) cur = ps[k] }
+  for (let k = 0; k < ps.length; k++) { const c = ps[k].classList, d = Math.abs(k - i); c.toggle('cur', k === i); c.toggle('past', k < i); c.toggle('n1', d === 1); c.toggle('n2', d === 2); c.toggle('far', d > 2); c.toggle('fut', k > i); if (k === i) cur = ps[k] }
   if (cur) { const b = $('#lyv-box'); b.scrollTo({ top: cur.offsetTop - b.clientHeight / 2 + cur.offsetHeight / 2, behavior: force ? 'auto' : 'smooth' }) }
 }
 function openLyv() {
@@ -3331,7 +3473,7 @@ document.addEventListener('click', async e => {
   }
   else if (a === 'play') {
     if (el.dataset.l === 'dl' && !isPrem()) return premiumSheet('Playing your downloads needs an active Premium.');
-    const l = el.dataset.l, coll = ['pl', 'dl', 'artist', 'album', 'albtr'].includes(l);
+    const l = el.dataset.l, coll = ['pl', 'dl', 'artist', 'album', 'albtr', 'ap'].includes(l);
     // FIX: If tapped from search results, record in search history
     if ((l === 'search') && list[i]) rpSearchPush(nt(list[i]));
     if (l === 'album' || l === 'albtr') ALB_NEXT = true;
@@ -3435,6 +3577,21 @@ document.addEventListener('click', async e => {
     document.querySelectorAll('#lyv-lines p, #pan-lyr p').forEach(p => { p._sp = null; p._li = undefined }); lyricsTick(au.currentTime * 1000, true)
   }
   else if (a === 'open-pl') { location.hash = '#code/' + el.dataset.code }
+  else if (a === 'open-ap') openAp(el.dataset.id)
+  else if (a === 'ap-play') { if (L.ap && L.ap.length) { S.ctxName = L.apMeta.name; playFrom(L.ap, 0, true, true) } }
+  else if (a === 'ap-shuf') { if (L.ap && L.ap.length) { S.ctxName = L.apMeta.name; const l = L.ap.slice().sort(() => Math.random() - .5); playFrom(l, 0, true, true) } }
+  else if (a === 'ap-rename') sheet(`<h3>Rename playlist</h3><input id="ap-name" maxlength="60" value="${esc(L.apMeta.name)}"><button class="btn" data-a="ap-do" data-act="rename" style="width:100%">Save</button>`)
+  else if (a === 'ap-vis') apEdit({ act: L.apMeta.hidden ? 'show-pl' : 'hide-pl' })
+  else if (a === 'ap-edit') { const t = L.ap[+el.dataset.i]; if (!t) return; const i0 = el.dataset.i;
+    sheet(`<h3>${esc(t.title)}</h3><div class="sub" style="margin-bottom:10px">Owner edit - only you can see this</div>
+      <button class="btn" data-a="ap-do" data-act="pin" data-i="${i0}" style="width:100%;margin-bottom:8px">Pin to top</button>
+      <button class="btn ghost" data-a="ap-do" data-act="unpin" data-i="${i0}" style="width:100%;margin-bottom:8px">Unpin</button>
+      <button class="btn ghost" data-a="ap-do" data-act="remove" data-i="${i0}" style="width:100%;margin-bottom:12px">Remove from this playlist</button>
+      <div class="sub">Move to another language</div><div class="actions" style="flex-wrap:wrap;margin-top:8px">${[['pa', 'Punjabi'], ['hi', 'Hindi'], ['en', 'English'], ['ur', 'Urdu'], ['ta', 'Tamil'], ['te', 'Telugu'], ['bn', 'Bengali'], ['mr', 'Marathi'], ['gu', 'Gujarati']].map(x => `<button class="btn sm ghost" data-a="ap-do" data-act="move" data-to="${x[0]}" data-i="${i0}">${x[1]}</button>`).join('')}</div>`) }
+  else if (a === 'ap-do') { const act = el.dataset.act; closeSheet();
+    if (act === 'rename') { const n = ($('#ap-name') || {}).value || ''; if (n.trim()) apEdit({ act: 'rename', name: n.trim() }); return }
+    const t = L.ap[+el.dataset.i]; if (!t) return; const v = ytId(t); if (!v) return toast('This song has no id');
+    apEdit(act === 'move' ? { act, v, to: el.dataset.to } : { act, v }) }
   else if (a === 'open-liked') location.hash = '#code/liked';
   else if (a === 'pl-play') { playFrom(L.pl || [], 0, true, true); S.ctx = '' }
   else if (a === 'pl-shuffle') { const s = (L.pl || []).slice().sort(() => Math.random() - .5); playFrom(s, 0, true, true); S.ctx = '' }
@@ -3519,7 +3676,8 @@ document.addEventListener('click', async e => {
   }
   else if (a === 'do-update') applyUpdate();
   else if (a === 'upd-later') { const u = $('#upd'); u.className = ''; u.innerHTML = updBanner(S.upd || {}) }
-  else if (a === 'set-bass') { const on = store.get('lm-bass') !== '1'; store.set('lm-bass', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); eqApply() }
+  else if (a === 'set-bass') { const on = NATAU ? !fxBass() : store.get('lm-bass') !== '1'; store.set('lm-bass', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); if (NATAU) fxPush(); else eqApply() }
+  else if (a === 'set-clear') { const on = !fxClear(); store.set('lm-clear', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); fxPush() }
   else if (a === 'set-duck') { duckOn = !duckOn; store.set('lm-duck2', duckOn ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', duckOn); duckAuto(); toast(duckOn ? 'Auto volume ON - music dips when you play a game' : 'Auto volume OFF') }
   else if (a === 'set-autoupd') { const on = store.get('lm-autoupd') === '0'; store.set('lm-autoupd', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); if (on) checkUpdate() }
   else if (a === 'adm-back') { location.hash = '#you' }
@@ -3596,11 +3754,11 @@ function injectCss() {
 .statgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.statgrid div{padding:12px;border-radius:14px;background:rgba(127,127,127,.12)}.statgrid b{display:block;font-size:22px}.statgrid span{font-size:12px;opacity:.7}
 #np-speed{font-size:12px;font-weight:800;order:0}#np-speed.on{color:#3b9dff}
 body.lg .top,body.lg .tabs,body.lg #mini{display:none!important}
-.lg-wrap{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:22px;overflow:hidden;background:#06070b;color:#eef1f8;text-align:center}
+.lg-wrap{position:fixed;left:0;top:0;width:100%;height:100vh;height:100dvh;min-height:100%;z-index:60;display:flex;align-items:center;justify-content:center;padding:22px;overflow:hidden;background:#06070b;color:#eef1f8;text-align:center}
 .lg-bg{position:absolute;inset:-32% -38%;display:flex;gap:14px;justify-content:center;align-items:flex-start;transform:rotate(-11deg)}
 .lg-col{flex:0 0 min(38vw,180px);overflow:visible}
 .lg-col:nth-child(2){margin-top:-70px}.lg-col:nth-child(3){margin-top:-24px}
-.lg-col>div{display:flex;flex-direction:column;gap:14px;animation:lgup 64s linear infinite;will-change:transform}
+.lg-col>div{display:flex;flex-direction:column;gap:14px;animation:lgup 64s linear infinite}
 .lg-col.dn>div{animation-name:lgdn;animation-duration:78s}
 .lg-col:nth-child(3)>div{animation-duration:58s}
 @keyframes lgup{from{transform:translate3d(0,0,0)}to{transform:translate3d(0,-50%,0)}}
@@ -3613,7 +3771,7 @@ body.lg .top,body.lg .tabs,body.lg #mini{display:none!important}
 .lg-c b{display:block;font-size:14px;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lg-c small{display:block;margin-top:2px;font-size:11.5px;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lg-shade{position:absolute;inset:0;pointer-events:none;background:rgba(6,7,11,.38);background-image:radial-gradient(ellipse 120% 70% at 50% 50%,transparent 40%,rgba(6,7,11,.55)),linear-gradient(rgba(6,7,11,.9),transparent 22%,transparent 74%,rgba(6,7,11,.95))}
-.lg-card{position:relative;width:100%;max-width:330px;padding:26px 22px 18px;border-radius:30px;background:rgba(8,9,15,.62);border:1px solid rgba(255,255,255,.12);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);box-shadow:0 24px 70px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.08);animation:lgin .9s cubic-bezier(.2,.8,.2,1) both}
+.lg-card{position:relative;width:100%;max-width:330px;padding:26px 22px 18px;border-radius:30px;background:rgba(8,9,15,.82);border:1px solid rgba(255,255,255,.12);box-shadow:0 24px 70px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.08);animation:lgin .9s cubic-bezier(.2,.8,.2,1) both}
 @keyframes lgin{from{opacity:0;transform:translateY(26px) scale(.96)}to{opacity:1;transform:none}}
 .lg-disc{position:relative;width:112px;height:112px;margin:0 auto;border-radius:50%;background:repeating-radial-gradient(circle,#0a0b11 0 2px,#1b1d2b 2px 4px);box-shadow:0 0 0 3px #5865f2,0 0 44px rgba(88,101,242,.6);display:grid;place-items:center;animation:lgspin 7s linear infinite}
 /* v23.1: the logo sits straight in the middle of the spinning disc (counter-rotates so it never turns upside down) */
@@ -3623,7 +3781,7 @@ body.lg .top,body.lg .tabs,body.lg #mini{display:none!important}
 .lg-card h1{margin:20px 0 6px;font-size:30px;letter-spacing:.2px;background:linear-gradient(90deg,#fff,#aebbff);-webkit-background-clip:text;background-clip:text;color:transparent}
 .lg-card p{margin:0;font-size:14px;opacity:.78;line-height:1.5;text-wrap:balance}
 .lg-eq{display:flex;gap:3px;height:40px;align-items:center;justify-content:center;margin:16px 0 18px;-webkit-mask-image:linear-gradient(90deg,transparent,#000 16%,#000 84%,transparent);mask-image:linear-gradient(90deg,transparent,#000 16%,#000 84%,transparent)}
-.lg-eq i{width:3px;height:100%;border-radius:3px;background:linear-gradient(180deg,#d6ddff,#8a97ff 42%,#5865f2 58%,#37b4ff);box-shadow:0 0 9px rgba(112,132,255,.65);transform:scaleY(.14);transform-origin:center;animation:lgq var(--d,.8s) ease-in-out infinite alternate;animation-delay:var(--dl,0s);will-change:transform}
+.lg-eq i{width:3px;height:100%;border-radius:3px;background:linear-gradient(180deg,#d6ddff,#8a97ff 42%,#5865f2 58%,#37b4ff);transform:scaleY(.14);transform-origin:center;animation:lgq var(--d,.8s) ease-in-out infinite alternate;animation-delay:var(--dl,0s)}
 @keyframes lgq{from{transform:scaleY(.14)}to{transform:scaleY(var(--m,1))}}
 .lg-btn{position:relative;overflow:hidden;display:flex;gap:10px;align-items:center;justify-content:center;width:100%;padding:15px;border:0;border-radius:999px;background:linear-gradient(135deg,#6a77ff,#4752e6);color:#fff;font:700 16px system-ui,sans-serif;box-shadow:0 10px 28px rgba(88,101,242,.5)}
 .lg-btn::after{content:'';position:absolute;top:0;bottom:0;width:40%;left:-60%;background:linear-gradient(100deg,transparent,rgba(255,255,255,.35),transparent);animation:lgs 2.8s infinite}
@@ -3681,6 +3839,9 @@ function lgCreatorFix() {   // "Created by" logo = the owner's own logo (logged-
   } catch (e) {}
 }
 function showLogin(msg) {
+  /* v24.4: already on the login screen -> do nothing. Requests that were still running when the person logged out came back with 401 and
+     drew the login screen AGAIN with "Your login expired" (flicker + wrong text + the Discord / Google buttons reset). */
+  if (document.body.classList.contains('lg') && view.querySelector('.lg-wrap')) return;
   bootDone();
   store.set('lm-tok', ''); TOK = '';
   try { au.pause() } catch (e) {}
@@ -3697,11 +3858,16 @@ function showLogin(msg) {
       <div class=\"lg-ver\">v${CV} · notifications + playlist add</div></div></div>`;
   lgCovers().then(l => { const el = $('.lg-bg'); if (l && el && JSON.stringify(l.slice(0, 36)) !== JSON.stringify(cached)) el.innerHTML = lgCols(l) });
   lgCreatorFix();
+  updShown = ''; setTimeout(() => { try { checkUpdate() } catch (e) {} }, 400);   // v24.2: update needs NO login
 }
 function doLogout() {     // v23.1: a real logout - token, profile, cached account and the music notification are all cleared
   try { store.set('lm-mt', ''); store.set('lm-prof', ''); store.set('lm-me', ''); store.set('lm-cfg', ''); store.set('lm-tok', ''); TOK = ''; MT = '' } catch (e) {}
   try { au.pause() } catch (e) {}
+  try { if (bridge && bridge.plStop) bridge.plStop() } catch (e) {}      // v24.4: the native player + its notification really stop (before, only paused)
   try { if (bridge && bridge.nowPlaying) bridge.nowPlaying('', '', false, '') } catch (e) {}
+  try { S.playing = false; userPaused = true } catch (e) {}
+  try { lyvHide() } catch (e) {} try { panHide() } catch (e) {} try { closeSheet() } catch (e) {}   // v24.4: lyrics / queue panel / menus must not stay on top of the login screen
+  try { document.querySelectorAll('.cr-wrap,.ask-wrap,.us-wrap,#ntpop').forEach(el => { el.hidden = true }) } catch (e) {}
   try { history.replaceState(null, '', location.pathname + location.search + '#login') } catch (e) {}
   showLogin('You are logged out.');
 }
@@ -4007,4 +4173,21 @@ document.addEventListener('visibilitychange', () => {
     try { HEAVYK = ''; carKey = ''; const t = S.cur, m = document.getElementById('mini-art'); if (t && m && !m.getAttribute('src')) m.src = art(t); ui() } catch (e) {}
   }
 });
+
+/* v24.2: SOUND (native player). bass boost on/off + bass power 0-110 % + clear voice. Android applies it in PlaybackService (equalizer + bass boost):
+   deep bass in the background, the voice in front, nothing sharp. Same three settings as the desktop app. */
+function fxBass() { const v = store.get('lm-bass'); return v === null || v === '' ? true : v === '1' }
+function fxClear() { const v = store.get('lm-clear'); return v === null || v === '' ? true : v === '1' }
+function fxPct() { const v = parseInt(store.get('lm-bassp'), 10); return isFinite(v) ? Math.max(0, Math.min(110, v)) : 60 }
+function fxLvl() { const v = parseInt(store.get('lm-lvl'), 10); return 60 }   // fixed, a little quieter on purpose: other people's voices stay audible at full phone volume
+function fxPush() { try { if (NATAU && bridge && bridge.plFx) bridge.plFx(fxBass() ? 1 : 0, fxPct(), fxClear() ? 1 : 0, fxLvl()) } catch (e) {} }
+document.addEventListener('input', e => {
+  const x = e.target; if (!x) return;
+  if (x.id === 'fx-lv') { const v = Math.max(80, Math.min(110, parseInt(x.value, 10) || 90)); store.set('lm-lvl', String(v)); const l = document.getElementById('fx-lvv'); if (l) l.textContent = v + '%'; fxPush(); return }
+  if (x.id !== 'fx-bp') return;
+  const v = Math.max(0, Math.min(110, parseInt(x.value, 10) || 0)); store.set('lm-bassp', String(v));
+  const l = document.getElementById('fx-bpv'); if (l) l.textContent = v + '%';
+  fxPush();
+});
+fxPush(); setTimeout(fxPush, 1500);
 })();
