@@ -1266,7 +1266,7 @@ async function moreForce() {
   for (let n = 0; n < 4; n++) {
     let w = 0; while (loadingMore && w++ < 40) await sleepMs(250);
     lastMoreMs = 0;
-    if (await moreLikeThis(n >= 2)) return true;
+    if (await moreLikeThis(n)) return true;   // v25.16: n = 0,1 strict -> 2 language only -> 3 anything
     await sleepMs(500);
   }
   return false;
@@ -1315,7 +1315,55 @@ function tLang(t) {
   if (/[\u0A00-\u0A7F]/.test(s)) return 'pa'; if (/[\u0900-\u097F]/.test(s)) return 'hi'; if (/[\u0B80-\u0BFF]/.test(s)) return 'ta';
   if (/[\u0C00-\u0C7F]/.test(s)) return 'te'; if (/[\uAC00-\uD7AF]/.test(s)) return 'ko';
   for (const k in TL) if (TL[k].test(l)) return k;
-  return 'en';
+  return tEnglish(s, l) ? 'en' : '?';   // v25.16: 'en' only when it really looks English; unknown Latin-script titles are '?' (not wrongly counted as English)
+}
+/* v25.16 SAME-LANGUAGE / SAME-ERA / SAME-MOOD GATE for autoplay (everyone, not only Premium) */
+const TENG = /\b(the|you|your|me|my|i|im|i'm|we|us|a|to|of|in|on|and|with|for|it|is|be|do|so|up|down|back|again|never|ever|baby|girl|boy|night|time|world|life|feel|like|don't|can't|it's|want|need|know|just|got|get|gone|away|home|dance|fire|light|dream|summer|without|about|better|best|better|good|bad)\b/g;
+const TENGA = /\b(taylor swift|ed sheeran|drake|the weeknd|weeknd|eminem|justin bieber|ariana grande|dua lipa|billie eilish|post malone|coldplay|imagine dragons|maroon 5|bruno mars|adele|rihanna|beyonce|katy perry|selena gomez|shawn mendes|charlie puth|sia|linkin park|kanye|travis scott|kendrick|chainsmokers|marshmello|alan walker|avicii|calvin harris|david guetta|lana del rey|sza|olivia rodrigo|harry styles|doja cat|lady gaga|michael jackson|queen|beatles|nirvana|metallica|one direction|sam smith|lewis capaldi|miley cyrus|jason derulo|pitbull|akon|ellie goulding|zayn|camila cabello|khalid|juice wrld|xxxtentacion|21 savage|future|lil)\b/;
+function tEnglish(s, l) {
+  if (/[^\x00-\x7F]/.test(s)) return false;
+  if (TENGA.test(l)) return true;
+  const m = String(l).match(TENG); return !!(m && m.length >= 2);
+}
+/* era: 0 = old (<=1999), 1 = middle (2000-2012), 2 = new (2013+), -1 = unknown. Year field from the server, a year in the title, or old/new words and well-known old artists */
+const TOLD = /\b(old|classic|retro|evergreen|purane|puraane|vintage|golden|70s|80s|90s|1970s|1980s|1990s|kishore|mohd rafi|rafi|lata mangeshkar|lata|mukesh|asha bhosle|manna dey|hemant kumar|talat mahmood|geeta dutt|kumar sanu|udit narayan|alka yagnik|abhijeet|sadhana sargam|anuradha paudwal|nusrat fateh|surinder shinda|kuldeep manak|chamkila|gurdas maan|hans raj hans|jagjit singh|ghulam ali|michael jackson|elvis|abba|bee gees|eagles|bob marley|queen)\b/;
+const TNEW = /\b(20(1[3-9]|2\d)|latest|trending|viral|new song|new release)\b/;
+function tEra(x) {
+  const y = x.yr || songYear(x); if (y) return y <= 1999 ? 0 : y <= 2012 ? 1 : 2;
+  const l = (String(x.title || '') + ' ' + String(x.author || '')).toLowerCase();
+  if (/\b(2000s|00s|2k)\b/.test(l)) return 1;
+  if (TNEW.test(l)) return 2;
+  if (TOLD.test(l)) return 0;
+  const ym = /\b(19[5-9]\d|20[0-2]\d)\b/.exec(l); if (ym) { const v = +ym[1]; return v <= 1999 ? 0 : v <= 2012 ? 1 : 2 }
+  return -1;
+}
+/* mood group: calm (sad / chill / love), loud (party / hype), devo (bhajan / shabad) - '' = unclear */
+function tMoodGrp(mv) {
+  const c = !!(mv.sad || mv.chill || mv.love), lo = !!(mv.party || mv.hype), d = !!mv.bhakti;
+  if (d && !c && !lo) return 'devo'; if (c && !lo && !d) return 'calm'; if (lo && !c && !d) return 'loud'; return '';
+}
+function gateProfile(t, P) {
+  const sl = tLang(t), E = [];
+  const e0 = tEra(t); if (e0 >= 0) E.push(e0);
+  if (!E.length) { const h = S.queue.slice(Math.max(0, S.qi - 5), S.qi).reverse(); for (const x of h) { const e = tEra(x); if (e >= 0) E.push(e) } }
+  const era = E.length ? Math.round(E.reduce((a, b) => a + b, 0) / E.length) : -1;
+  const grp = tMoodGrp(tMood(t)) || tMoodGrp(P.topMood ? { [P.topMood]: 1 } : {});
+  return { lang: sl !== '?' ? sl : P.topLang, era, grp, arts: new Set(Object.keys(P.art)) };
+}
+/* level 0-1 = strict (language + era + mood); level 2 = language only; level 3 = nothing (last resort so music never stops) */
+function gateOk(x, G, level) {
+  if (level >= 3) return true;
+  const a = tArt(x.author);
+  if (G.lang && !G.arts.has(a)) { const L = tLang(x); if (L !== '?' && L !== G.lang) return false }
+  if (level >= 2) return true;
+  if (G.era >= 0) { const e = tEra(x); if (e >= 0 && Math.abs(e - G.era) >= 2) return false }
+  if (G.grp) { const g = tMoodGrp(tMood(x)); if (g && g !== G.grp) return false }
+  return true;
+}
+function gateQuery(G, P) {
+  const ln = TLN[G.lang] || '', mn = P.topMood === 'bhakti' ? 'devotional' : P.topMood === 'hype' ? 'rap' : P.topMood || '';
+  const ew = G.era === 0 ? 'old classic' : G.era === 2 ? 'new trending' : '';
+  return `${ln} ${ew} ${mn} songs`.replace(/\s+/g, ' ').trim();
 }
 function tMood(t) { const l = (String(t.title || '') + ' ' + String(t.author || '')).toLowerCase(), o = {}; for (const k in TM) if (TM[k].test(l)) o[k] = 1; return o }
 function tasteSkip() {
@@ -1334,17 +1382,18 @@ function tasteBuild(t) {
   P.mt = P.mt || 1; P.at = P.at || 1; P.lt = P.lt || 1;
   jget('lm-skip', []).slice(0, 20).forEach(x => { if (x && x.a) P.skipA[x.a] = (P.skipA[x.a] || 0) + 1 });
   const top = o => Object.keys(o).sort((a, b) => o[b] - o[a])[0] || '';
-  P.topLang = top(P.lang) || 'en'; P.topMood = top(P.mood); return P;
+  { const pl = Object.assign({}, P.lang); delete pl['?']; P.topLang = top(pl) || ''; } P.topMood = top(P.mood); return P;
 }
 function tasteScore(c, P) {
   const L = tLang(c), mv = tMood(c), a = tArt(c.author), lw = (P.lang[L] || 0) / P.lt; let s = 0;
-  s += lw >= .5 ? 4 * lw : (lw > 0 ? 2 * lw : -3);                                  // same language as what they play now
+  s += L === '?' ? 0 : (lw >= .5 ? 4 * lw : (lw > 0 ? 2 * lw : -3));              // same language as what they play now (unknown = neutral)
   let m = 0, mn = 0; for (const k in mv) { m += (P.mood[k] || 0) / P.mt; mn++ } s += mn ? 3 * m / mn : 0;   // same mood / vibe
   s += Math.min(1.2, ((P.art[a] || 0) / P.at) * 2);                                 // artists they stay with
   if (P.skipA[a] >= 2) s -= 3; else if (P.skipA[a] === 1) s -= 1;                   // artists they skip
   const h = P.hour; if ((h >= 23 || h < 5) && mv.chill) s += .8; if (h >= 5 && h < 9 && (mv.bhakti || mv.chill)) s += .6; if (h >= 17 && h < 23 && mv.party) s += .4;
   const calm = (P.mood.sad || 0) + (P.mood.chill || 0) + (P.mood.love || 0), loud = (P.mood.party || 0) + (P.mood.hype || 0);
   if (calm > loud * 1.5 && (mv.party || mv.hype)) s -= 1.5; if (loud > calm * 1.5 && (mv.sad || mv.chill)) s -= 1.5;   // no sudden mood jump
+  if (P.era >= 0) { const e = tEra(c); if (e >= 0) s += e === P.era ? 1.5 : (Math.abs(e - P.era) === 1 ? 0 : -3) }   // same era (new with new, old with old)
   if (c.duration && (c.duration < 90000 || c.duration > 540000)) s -= 2;            // not a clip, not a 1-hour mix
   return s;
 }
@@ -1353,7 +1402,8 @@ function tasteRank(list, P, t) {
   for (const o of sc) { const a = tArt(o.c.author); if ((cnt[a] || 0) >= 2) continue; cnt[a] = (cnt[a] || 0) + 1; out.push(o.c) }
   return out;
 }
-async function moreLikeThis(wide) {
+async function moreLikeThis(level) {
+  level = +level || 0; const wide = level >= 2;   // v25.16: level 0-1 strict gate, 2 = language only, 3 = anything (last resort)
   if (albOnly()) return false;   // v25.5: album mode - nothing from outside the album
   if (!netFree()) return false;  // v23.8-fix4: the playing song keeps the connection until it is buffered
   // FIX: cooldown to prevent autoplay from spamming the queue with unrelated/repeated songs
@@ -1374,26 +1424,27 @@ async function moreLikeThis(wide) {
       return true;
     };
     let fresh = [];
-    try {   // same language + mood + vibe, like YouTube radio / the Discord bot's autoplay
-      const prem = isPrem();   // v24.4: Premium = smart autoplay (language + mood + vibe), everyone else = the same as before
-      const d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: prem ? '30' : '14', av: CV }));
-      fresh = oneEach(arr(d.songs).map(nt).filter(keep));
-      if (prem) {
+    const P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
+    const pass = x => gateOk(x, G, level);
+    try {   // v25.16: same language + same era (new/old) + same mood, for EVERYONE; Premium additionally ranks by taste
+      const prem = isPrem();
+      const d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: '30', av: CV }));
+      fresh = oneEach(arr(d.songs).map(nt).filter(keep)).filter(pass);
+      if (prem || fresh.length < 6) {   // one targeted search made from the SAME language + era + mood (Premium always, others only when too few matched)
         try {
-          const P = tasteBuild(t), ln = TLN[P.topLang] || '', mn = P.topMood === 'bhakti' ? 'devotional' : P.topMood === 'hype' ? 'rap' : P.topMood;
-          const d2 = await api('/api/music/search?query=' + encodeURIComponent((mn ? `${ln} ${mn} songs` : `latest ${ln} songs`).trim()));
+          const d2 = await api('/api/music/search?query=' + encodeURIComponent(gateQuery(G, P) || `${t.author} songs`));
           const have = new Set(fresh.map(x => x.uri || fb(x)));
-          fresh = fresh.concat(oneEach(arr(d2.songs).map(nt).filter(keep)).filter(x => !have.has(x.uri || fb(x))));
-          fresh = tasteRank(fresh, P, t);
+          fresh = fresh.concat(oneEach(arr(d2.songs).map(nt).filter(keep)).filter(x => !have.has(x.uri || fb(x)) && pass(x)));
         } catch (e) {}
       }
+      if (prem) { try { fresh = tasteRank(fresh, P, t) } catch (e) {} }
       fresh = fresh.slice(0, 14);
     } catch (e) {}
     if (!fresh.length) {   // older server: search for the SONG itself (never for the trending / search page it was opened from)
       for (const qq of (wide ? [`${t.author} best songs`, `${t.author} new songs`, `top songs like ${t.title}`, `${t.title}`] : [`${t.title} ${t.author}`, `${t.author} songs`, `${t.author} hits`])) {
         if (!qq.trim()) continue;
         const d = await api('/api/music/search?query=' + encodeURIComponent(qq.trim()));
-        fresh = oneEach(arr(d.songs).map(nt).filter(keep)).slice(0, 12);
+        fresh = oneEach(arr(d.songs).map(nt).filter(keep)).filter(pass).slice(0, 12);
         if (fresh.length) break;
       }
     }
