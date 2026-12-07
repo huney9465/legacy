@@ -48,6 +48,7 @@ public final class MainActivity extends AppCompatActivity {
     private static WebViewAssetLoader sLoader;
     private static boolean sPlayReq;
     private static String sToken;
+    private static String[] sListen;   // v25.16: legacymusic://listen?id=..&t=..&a=.. (Discord / website 'Play on Legacy Music' link)
     private static WebView sWeb;
     private FileChooser chooser;
     private String[] pendingUpdate;
@@ -236,6 +237,7 @@ public final class MainActivity extends AppCompatActivity {
             MainActivity mainActivity = MainActivity.sAct;
             if (mainActivity != null) {
                 mainActivity.deliverToken();
+                mainActivity.deliverListen();
             }
             MainActivity.flushCmd();
             MainActivity.deliverPlay();
@@ -497,6 +499,15 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
+    public void deliverListen() {
+        String[] l = sListen;
+        if (l == null || !sLoaded) {
+            return;
+        }
+        sListen = null;
+        js("window.lmListen && window.lmListen(" + JSONObject.quote(l[0]) + "," + JSONObject.quote(l[1]) + "," + JSONObject.quote(l[2]) + ")");
+    }
+
     /* JADX INFO: Access modifiers changed from: private */
     public void deliverToken() {
         String str = sToken;
@@ -602,6 +613,31 @@ public final class MainActivity extends AppCompatActivity {
             sToken = queryParameter;
             deliverToken();
         }
+        try {
+            if (data != null && "legacymusic".equals(data.getScheme()) && "listen".equals(data.getHost())) {
+                String lid = data.getQueryParameter("id");
+                if (lid != null && lid.matches("^[A-Za-z0-9_-]{11}$")) {
+                    String lt = data.getQueryParameter("t");
+                    String la = data.getQueryParameter("a");
+                    if (lt == null) {
+                        lt = "";
+                    }
+                    if (la == null) {
+                        la = "";
+                    }
+                    if (lt.length() > 200) {
+                        lt = lt.substring(0, 200);
+                    }
+                    if (la.length() > 200) {
+                        la = la.substring(0, 200);
+                    }
+                    sListen = new String[]{lid, lt, la};
+                    deliverListen();
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "listen link", e);
+        }
     }
 
     /* JADX INFO: Access modifiers changed from: private */
@@ -704,6 +740,7 @@ public final class MainActivity extends AppCompatActivity {
             sWeb.loadUrl(HOME);
         } else if (sLoaded) {
             deliverToken();
+            deliverListen();
             flushCmd();
         }
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) { // from class: com.legacymusic.app.MainActivity.1
