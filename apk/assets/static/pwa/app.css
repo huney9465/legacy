@@ -833,3 +833,15 @@ html[data-lya="3"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lyt
 html[data-lya="4"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lydrop;animation-duration:.62s}
 html[data-lya="5"] :is(#lyv-lines,.lyp-in,#np-lines) p.cur .w{animation-name:lyfade;animation-duration:.8s}
 @media (prefers-reduced-motion:reduce){#lyv-lines p.fut,.lyp-in p.fut{transform:none!important}}
+
+/* v25.2 instrumental "tune" animation (shown in place of lyrics when nobody is singing) */
+.lytune{display:none;align-items:center;justify-content:center;gap:9px;padding:14px 0;position:sticky;bottom:12px;pointer-events:none}
+html[data-lytune] .lytune{display:flex}
+.lytune-i{position:static;padding:2px 0;display:inline-flex}
+.lytune svg{width:26px;height:26px;fill:#fff;animation:lytn 1.7s ease-in-out infinite}
+.lytune svg.n2{animation-delay:.5s}
+.lytune i{display:block;width:5px;height:24px;border-radius:4px;background:linear-gradient(#fff,rgba(255,255,255,.35));transform-origin:50% 100%;animation:lytb .9s ease-in-out infinite}
+.lytune i:nth-of-type(2){animation-delay:.14s}.lytune i:nth-of-type(3){animation-delay:.28s}.lytune i:nth-of-type(4){animation-delay:.07s}.lytune i:nth-of-type(5){animation-delay:.21s}
+@keyframes lytb{0%,100%{transform:scaleY(.22)}50%{transform:scaleY(1)}}
+@keyframes lytn{0%,100%{transform:translateY(0) rotate(-7deg);opacity:.65}50%{transform:translateY(-7px) rotate(7deg);opacity:1}}
+@media (prefers-reduced-motion:reduce){.lytune i,.lytune svg{animation:none}}
