@@ -157,6 +157,7 @@ public final class PlaybackService extends Service {
     private static volatile boolean sFxBass = false;   // v25: OFF until the user turns it on
     private static volatile boolean sFxClear = true;
     private static volatile int sFxPct = 85;
+    private static volatile boolean sFxLite = false;   // free users: slightly softer / less clear highs (page sends level 60; Premium / Admin / Owner send 70)
     private static volatile int sFxLevel = 70;   // fixed output level (about -4.4 dB): the phone at full volume still lets you hear people around you
     private android.media.audiofx.LoudnessEnhancer loud;
     private static volatile float sHead = 1.0f;
@@ -194,6 +195,7 @@ public final class PlaybackService extends Service {
                 sFxBass = f.length > 0 && "1".equals(f[0].trim());
                 sFxPct = Math.max(0, Math.min(110, Integer.parseInt(f.length > 1 ? f[1].trim() : "60")));
                 sFxClear = f.length > 2 && "1".equals(f[2].trim());
+                sFxLite = f.length > 3 && "60".equals(f[3].trim());
             } catch (Throwable t) {
                 Log.w(TAG, "fx parse", t);
             }
@@ -612,6 +614,7 @@ public final class PlaybackService extends Service {
         if (DSP) {   // v25.3: the sound is made by LmFx (same on every phone) -> the phone's own Equalizer / BassBoost / Loudness stay flat and off
             LmFx.sOn = sFxBass;
             LmFx.sPct = sFxPct;
+            LmFx.sLite = sFxLite;
             try {
                 if (eq != null) {
                     short nb = eq.getNumberOfBands();
