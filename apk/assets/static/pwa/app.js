@@ -1294,7 +1294,7 @@ async function moreForce() {
 }
 /* ───────── v24.3 AUTO PLAYLISTS: Legacy Cloud makes the public "Top ..." playlists by itself (server: auto_playlists.py) ───────── */
 function apCount(t, my) {   // a song that really played for 30 s counts as one listen
-  setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; const v = ytId(t); if (!v) return;
+  setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; try { vibeLearn(t) } catch (e) {} const v = ytId(t); if (!v) return;
     api('/api/app/played', { method: 'POST', body: { v, title: t.title || '', author: t.author || '', thumbnail: t.thumbnail || '', duration: t.duration || 0 } }).catch(() => {}) } catch (e) {} }, 30000);
 }
 const apCards = (list, country) => `<h2>Made for you <small>Top songs${country ? ' in ' + esc(country) : ''}</small></h2><div class="cards">${list.map(p => `<button class="card" data-a="open-ap" data-id="${esc(p.id)}"><span class="cv" style="${bgi(p.cover)}"><b><svg viewBox="0 0 24 24">${PLAY}</svg></b></span><span class="t">${esc(p.name)}${p.hidden ? ' (hidden)' : ''}</span><span class="s">${p.count} songs</span></button>`).join('')}</div>`;
@@ -1324,12 +1324,35 @@ const TL = {
 const TLN = { pa: 'punjabi', hi: 'hindi', en: 'english', bh: 'bhojpuri', hr: 'haryanvi', ta: 'tamil', te: 'telugu', ml: 'malayalam', mr: 'marathi', bn: 'bengali', gu: 'gujarati', ko: 'korean', es: 'spanish' };
 const TM = {
   sad: /\b(sad|broken|alone|lonely|judaai|judai|dard|bewafa|bewafaa|tanha|heartbreak|cry|tears|aansu|rona|yaad|miss|alvida|toota|dukh|gham|sorry|lost|hurt|pain)\b/,
-  love: /\b(love|pyaar|pyar|ishq|ishk|mohabbat|romantic|dil|tum|tumhe|tere|sanam|saiyaan|heart|kiss|forever|valentine)\b/,
+  love: /\b(love|pyaar|pyar|ishq|ishk|mohabbat|romantic|dil|sanam|saiyaan|heart|kiss|forever|valentine|wafa|ishqa|mahi|soniye|sohniye|jaan|jaanu|mera dil|tere bina|bina tere|sath|saath|hamesha|nazar|pehli|pehla)\b/,
   party: /\b(party|dance|dj|club|bhangra|naach|nach|gabru|dhol|beat|drop|bass|groove|nightclub|desi)\b/,
   chill: /\b(lofi|lo-fi|chill|calm|slow|acoustic|unplugged|soft|relax|sleep|mellow|study|rain|barish|midnight|raat)\b/,
-  hype: /\b(gym|workout|power|beast|hustle|attitude|swag|rap|drill|hip hop|hiphop|savage|legend|boss|gangster|bandook|mafia)\b/,
+  hype: /\b(gym|workout|power|beast|hustle|attitude|swag|rap|drill|hip hop|hiphop|savage|legend|boss|gangster|bandook|mafia|rollin|rolling|king|kingdom|supreme|elevated|baller|cheques|cheque|flex|goli|thar|sher|daku|haveli|jatt|jatti|hoodie|hudi|gunman|badmash|badmashi|dhakka|raftaar|savage)\b/,
   bhakti: /\b(bhajan|aarti|shabad|gurbani|waheguru|krishna|hanuman|shiv|mantra|chalisa|devotional|kirtan|ganesh|durga)\b/
 };
+/* v25.17 SMART AUTOPLAY 2: a title like "Elevated" or "Supreme" has no mood word, so it used to get NO mood and sank under every song with "pyaar / tere".
+   Now: (1) the artist's vibe is learned from what the person really listens to (30 s plays), (2) similar artists form clusters (pa_urban: swag / action,
+   pa_soft: romantic ...), (3) mixed taste (action + romantic) is served in the SAME mix as the person listens, not just the loudest word. */
+const TCL = {
+  pa_urban: ['shubh', 'karan aujla', 'ap dhillon', 'sidhu moose wala', 'sidhu moosewala', 'gurinder gill', 'sunny malton', 'jassa dhillon', 'gur sidhu', 'navaan sandhu', 'intense', 'bohemia', 'cheema y', 'gminxr', 'talwiinder', 'imran khan', 'tegi pannu', 'harnoor', 'jazzy b', 'arjan dhillon', 'mxrci', 'diljit dosanjh', 'hustinder', 'gulab sidhu', 'baaghi', 'jerry', 'inder chahal'],
+  pa_soft: ['satinder sartaaj', 'amrinder gill', 'prabh gill', 'jass manak', 'kaka', 'nirvair pannu', 'sajjan adeeb', 'mannat noor', 'ammy virk', 'gurnam bhullar', 'sharry mann', 'babbu maan', 'jordan sandhu', 'ranjit bawa', 'maninder buttar', 'afsana khan', 'nimrat khaira', 'gurnazar', 'rajvir jawanda', 'ninja'],
+  hi_love: ['arijit singh', 'jubin nautiyal', 'atif aslam', 'darshan raval', 'armaan malik', 'b praak', 'mohit chauhan', 'shreya ghoshal', 'sonu nigam', 'tulsi kumar', 'palak muchhal', 'papon', 'vishal mishra', 'raghav chaitanya', 'stebin ben'],
+  hi_hype: ['badshah', 'yo yo honey singh', 'honey singh', 'emiway bantai', 'divine', 'raftaar', 'mc stan', 'krsna', 'seedhe maut', 'king', 'fotty seven', 'ikka', 'hard kaur']
+};
+const TCL_VIBE = { pa_urban: { hype: 1 }, pa_soft: { love: 1 }, hi_love: { love: 1 }, hi_hype: { hype: 1 } };
+const tClusterOf = a => { for (const k in TCL) if (TCL[k].includes(a)) return k; return '' };
+let _vibe = null;
+const vibeGet = () => _vibe || (_vibe = jget('lm-vibe', {}) || {});
+/* a song listened for 30 s teaches the app which vibe this artist has FOR THIS PERSON (n = every listen, so a mixed artist is not forced into one mood) */
+function vibeLearn(t) {
+  try {
+    const a = tArt(t.author); if (!a) return;
+    const V = vibeGet(), e = V[a] || (V[a] = { n: 0 }); e.n++;
+    const mv = tMoodTitle(t); for (const k in mv) e[k] = (e[k] || 0) + 1;
+    const keys = Object.keys(V); if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete V[k];
+    store.set('lm-vibe', JSON.stringify(V));
+  } catch (e) {}
+}
 const tArt = a => String(a || '').toLowerCase().replace(/\s*-\s*topic$/, '').replace(/vevo$/, '').replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim();
 function tLang(t) {
   const s = String(t.title || '') + ' ' + String(t.author || ''), l = s.toLowerCase();
@@ -1368,7 +1391,11 @@ function gateProfile(t, P) {
   const e0 = tEra(t); if (e0 >= 0) E.push(e0);
   if (!E.length) { const h = S.queue.slice(Math.max(0, S.qi - 5), S.qi).reverse(); for (const x of h) { const e = tEra(x); if (e >= 0) E.push(e) } }
   const era = E.length ? Math.round(E.reduce((a, b) => a + b, 0) / E.length) : -1;
-  const grp = tMoodGrp(tMood(t)) || tMoodGrp(P.topMood ? { [P.topMood]: 1 } : {});
+  const cw = (P.mood.sad || 0) + (P.mood.chill || 0) + (P.mood.love || 0), lw2 = (P.mood.party || 0) + (P.mood.hype || 0), dw = P.mood.bhakti || 0;
+  let grp;   // mixed taste (action + romantic both played) -> '' = NO mood gate, both kinds are allowed
+  if (dw > cw + lw2) grp = 'devo';
+  else if (cw > 0 && lw2 > 0 && Math.min(cw, lw2) / Math.max(cw, lw2) > .3) grp = '';
+  else grp = tMoodGrp(tMood(t)) || (cw > lw2 * 1.5 ? 'calm' : lw2 > cw * 1.5 ? 'loud' : '');
   return { lang: sl !== '?' ? sl : P.topLang, era, grp, arts: new Set(Object.keys(P.art)) };
 }
 /* level 0-1 = strict (language + era + mood); level 2 = language only; level 3 = nothing (last resort so music never stops) */
@@ -1386,7 +1413,16 @@ function gateQuery(G, P) {
   const ew = G.era === 0 ? 'old classic' : G.era === 2 ? 'new trending' : '';
   return `${ln} ${ew} ${mn} songs`.replace(/\s+/g, ' ').trim();
 }
-function tMood(t) { const l = (String(t.title || '') + ' ' + String(t.author || '')).toLowerCase(), o = {}; for (const k in TM) if (TM[k].test(l)) o[k] = 1; return o }
+function tMoodTitle(t) { const l = (String(t.title || '') + ' ' + String(t.author || '')).toLowerCase().replace(/\b(no|not|never|zero)\s+love\b/g, ' '), o = {}; for (const k in TM) if (TM[k].test(l)) o[k] = 1; return o }
+/* the mood of a song: its title words first; if the title says nothing: the artist's learned vibe (only when clearly dominant), then the artist cluster */
+function tMood(t) {
+  const o = tMoodTitle(t); if (Object.keys(o).length) return o;
+  const a = tArt(t.author); if (!a) return o;
+  const e = vibeGet()[a];
+  if (e && e.n >= 3) for (const k in TM) if ((e[k] || 0) >= e.n * .6) o[k] = 1;
+  if (!Object.keys(o).length) { const c = tClusterOf(a); if (c) Object.assign(o, TCL_VIBE[c]) }
+  return o;
+}
 function tasteSkip() {
   const t = S.cur; if (!t || !isPrem() || !(au.currentTime < 25)) return;
   const l = jget('lm-skip', []); l.unshift({ a: tArt(t.author) }); store.set('lm-skip', JSON.stringify(l.slice(0, 40)));
@@ -1396,9 +1432,9 @@ function tasteBuild(t) {
     .concat(jget('lm-hist', []).slice(0, 12).map(h => ({ title: h.t, author: h.a })));
   const seenT = new Set(), rs = []; raw.unshift({ title: t.title, author: t.author });
   for (const r of raw) { const k = String(r.title || '').toLowerCase(); if (!k || seenT.has(k)) continue; seenT.add(k); rs.push(r); if (rs.length >= 10) break }
-  const P = { lang: {}, mood: {}, art: {}, skipA: {}, lt: 0, mt: 0, at: 0, hour: new Date().getHours(), n: rs.length };
+  const P = { lang: {}, mood: {}, art: {}, skipA: {}, cl: {}, lt: 0, mt: 0, at: 0, hour: new Date().getHours(), n: rs.length };
   rs.forEach((r, i) => { const w = Math.pow(.82, i), L = tLang(r), mv = tMood(r), a = tArt(r.author);
-    P.lang[L] = (P.lang[L] || 0) + w; P.lt += w; P.art[a] = (P.art[a] || 0) + w; P.at += w;
+    P.lang[L] = (P.lang[L] || 0) + w; P.lt += w; P.art[a] = (P.art[a] || 0) + w; P.at += w; { const c = tClusterOf(a); if (c) P.cl[c] = (P.cl[c] || 0) + w }
     for (const k in mv) { P.mood[k] = (P.mood[k] || 0) + w; P.mt += w } });
   P.mt = P.mt || 1; P.at = P.at || 1; P.lt = P.lt || 1;
   jget('lm-skip', []).slice(0, 20).forEach(x => { if (x && x.a) P.skipA[x.a] = (P.skipA[x.a] || 0) + 1 });
@@ -1409,7 +1445,8 @@ function tasteScore(c, P) {
   const L = tLang(c), mv = tMood(c), a = tArt(c.author), lw = (P.lang[L] || 0) / P.lt; let s = 0;
   s += L === '?' ? 0 : (lw >= .5 ? 4 * lw : (lw > 0 ? 2 * lw : -3));              // same language as what they play now (unknown = neutral)
   let m = 0, mn = 0; for (const k in mv) { m += (P.mood[k] || 0) / P.mt; mn++ } s += mn ? 3 * m / mn : 0;   // same mood / vibe
-  s += Math.min(1.2, ((P.art[a] || 0) / P.at) * 2);                                 // artists they stay with
+  s += Math.min(2.2, ((P.art[a] || 0) / P.at) * 3.5);                               // artists they stay with
+  { const c = tClusterOf(a); if (c && P.cl[c]) s += Math.min(1.5, 2 * P.cl[c] / P.at) }   // similar artists (same vibe family)
   if (P.skipA[a] >= 2) s -= 3; else if (P.skipA[a] === 1) s -= 1;                   // artists they skip
   const h = P.hour; if ((h >= 23 || h < 5) && mv.chill) s += .8; if (h >= 5 && h < 9 && (mv.bhakti || mv.chill)) s += .6; if (h >= 17 && h < 23 && mv.party) s += .4;
   const calm = (P.mood.sad || 0) + (P.mood.chill || 0) + (P.mood.love || 0), loud = (P.mood.party || 0) + (P.mood.hype || 0);
@@ -1418,10 +1455,46 @@ function tasteScore(c, P) {
   if (c.duration && (c.duration < 90000 || c.duration > 540000)) s -= 2;            // not a clip, not a 1-hour mix
   return s;
 }
+const tBucket = c => { const mv = tMood(c), lo = !!(mv.party || mv.hype), ca = !!(mv.sad || mv.chill || mv.love); return lo && !ca ? 'loud' : ca && !lo ? 'calm' : '' };
+/* best songs first, BUT the mix follows what the person plays: if they listen to action + romantic, the queue has both (in their ratio), not only the romantic ones.
+   Up to 4 songs of one artist (their favourite artist), never 3 in a row. */
 function tasteRank(list, P, t) {
-  const sc = list.map((c, i) => ({ c, s: tasteScore(c, P) - i * .01 })).sort((x, y) => y.s - x.s), out = [], cnt = {}; cnt[tArt(t.author)] = 1;
-  for (const o of sc) { const a = tArt(o.c.author); if ((cnt[a] || 0) >= 2) continue; cnt[a] = (cnt[a] || 0) + 1; out.push(o.c) }
+  const sc = list.map((c, i) => ({ c, s: tasteScore(c, P) - i * .01, b: tBucket(c) })).sort((x, y) => y.s - x.s);
+  const calm = (P.mood.sad || 0) + (P.mood.chill || 0) + (P.mood.love || 0), loud = (P.mood.party || 0) + (P.mood.hype || 0);
+  const share = calm + loud > 0 ? loud / (calm + loud) : -1;   // how much of their listening is action / loud
+  const mixed = share > .2 && share < .8;
+  const ta = tArt(t.author), out = [], cnt = {}, used = new Set(); cnt[ta] = 1;
+  let nl = 0, nc = 0;
+  for (let slot = 0; slot < 14; slot++) {
+    let want = '';
+    if (mixed) { const have = nl + nc; want = have === 0 ? (share >= .5 ? 'loud' : 'calm') : (nl / have < share ? 'loud' : 'calm') }
+    let pick = -1, any = -1;
+    for (let i = 0; i < sc.length; i++) {
+      if (used.has(i)) continue;
+      const a = tArt(sc[i].c.author);
+      if ((cnt[a] || 0) >= (a === ta ? 5 : 4)) continue;
+      const l2 = out.slice(-2); if (l2.length === 2 && l2.every(x => tArt(x.author) === a)) continue;
+      if (any < 0) any = i;
+      if (want && sc[i].b === want) { pick = i; break }
+    }
+    if (pick < 0) pick = any; if (pick < 0) break;
+    used.add(pick); const o = sc[pick]; out.push(o.c); const a = tArt(o.c.author); cnt[a] = (cnt[a] || 0) + 1;
+    if (o.b === 'loud') nl++; else if (o.b === 'calm') nc++;
+  }
   return out;
+}
+/* Premium: up to 5 searches made from the person's own vibe: language + era + main mood, the OTHER mood of a mixed taste, a similar artist, the playing artist */
+const TMQ = { hype: 'rap swag', love: 'romantic', party: 'party', chill: 'lofi chill', sad: 'sad', bhakti: 'devotional' };
+function tasteQueries(G, P, t, prem) {
+  const base = gateQuery(G, P) || `${t.author} songs`, out = [base]; if (!prem) return out;
+  const ln = TLN[G.lang] || '', ew = G.era === 0 ? 'old' : G.era === 2 ? 'new' : '', mk = k => `${ln} ${ew} ${TMQ[k]} songs`.replace(/\s+/g, ' ').trim();
+  const ms = Object.keys(P.mood).filter(k => P.mood[k] > 0 && TMQ[k]).sort((x, y) => P.mood[y] - P.mood[x]);
+  const top = ms[0], top2 = ms.find(k => k !== top && tMoodGrp({ [k]: 1 }) !== tMoodGrp({ [top]: 1 }));
+  if (top && top !== P.topMood) out.push(mk(top)); if (top2) out.push(mk(top2));
+  const a = tArt(t.author), c = tClusterOf(a);
+  if (c) { const mates = TCL[c].filter(x => x !== a); if (mates.length) out.push(mates[Math.floor(Math.random() * mates.length)] + ' songs') }
+  if (t.author) out.push(`${t.author} songs`);
+  return [...new Set(out)].slice(0, 5);
 }
 async function moreLikeThis(level) {
   level = +level || 0; const wide = level >= 2;   // v25.16: level 0-1 strict gate, 2 = language only, 3 = anything (last resort)
@@ -1451,15 +1524,19 @@ async function moreLikeThis(level) {
       const prem = isPrem();
       const d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: '30', av: CV }));
       fresh = oneEach(arr(d.songs).map(nt).filter(keep)).filter(pass);
-      if (prem || fresh.length < 6) {   // one targeted search made from the SAME language + era + mood (Premium always, others only when too few matched)
+      if (prem || fresh.length < 6) {   // v25.17: several searches made from the SAME language + era + mood(s) + similar artists (Premium); others only when too few matched
         try {
-          const d2 = await api('/api/music/search?query=' + encodeURIComponent(gateQuery(G, P) || `${t.author} songs`));
+          const rs = await Promise.all(tasteQueries(G, P, t, prem).map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
           const have = new Set(fresh.map(x => x.uri || fb(x)));
-          fresh = fresh.concat(oneEach(arr(d2.songs).map(nt).filter(keep)).filter(x => !have.has(x.uri || fb(x)) && pass(x)));
+          for (const d2 of rs) {
+            if (!d2) continue;
+            const add = oneEach(arr(d2.songs).map(nt).filter(keep)).filter(x => !have.has(x.uri || fb(x)) && pass(x));
+            add.forEach(x => have.add(x.uri || fb(x))); fresh = fresh.concat(add);
+          }
         } catch (e) {}
       }
       if (prem) { try { fresh = tasteRank(fresh, P, t) } catch (e) {} }
-      fresh = fresh.slice(0, 14);
+      fresh = prem ? fresh.slice(0, 14) : fresh.slice(0, 14);
     } catch (e) {}
     if (!fresh.length) {   // older server: search for the SONG itself (never for the trending / search page it was opened from)
       for (const qq of (wide ? [`${t.author} best songs`, `${t.author} new songs`, `top songs like ${t.title}`, `${t.title}`] : [`${t.title} ${t.author}`, `${t.author} songs`, `${t.author} hits`])) {
