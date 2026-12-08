@@ -48,7 +48,7 @@ Java_com_legacymusic_app_DiscordPresence_nInit(JNIEnv* e, jclass cls, jlong appI
     gClient->SetApplicationId(gApp);
     gClient->SetStatusChangedCallback([](discordpp::Client::Status s, discordpp::Client::Error err, int32_t d) {
         LOG("status=%d error=%d detail=%d", (int)s, (int)err, (int)d);
-        cb_str("onStatus", "", "", (long long)(int)s);
+        cb_str("onStatus", std::to_string((int)err), "", (long long)(int)s);
     });
     gClient->SetTokenExpirationCallback([]() { cb_str("onExpired", "", "", 0); });
     LOG("client created for app %llu", (unsigned long long)gApp);
