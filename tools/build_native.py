@@ -33,7 +33,7 @@ ok = True
 for abi, tr in TRIPLE.items():
     d = os.path.join(PRES, abi)
     if not os.path.exists(os.path.join(d, "libdiscord_partner_sdk.so")): continue
-    cmd = [os.path.join(bin_, tr + "-clang++"), "-std=c++17", "-shared", "-fPIC", "-O2", "-static-libstdc++", "-I", inc,
+    cmd = [os.path.join(bin_, tr + "-clang++"), "-std=c++17", "-shared", "-fPIC", "-O2", "-static-libstdc++", "-Wl,--no-undefined", "-I", inc,
            os.path.join(ROOT, "native", "lmpresence.cpp"), "-L", d, "-ldiscord_partner_sdk", "-llog",
            "-o", os.path.join(d, "liblmpresence.so")]
     print("+", " ".join(cmd), flush=True)
