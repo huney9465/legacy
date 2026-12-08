@@ -142,6 +142,22 @@ public final class DiscordPresence {
         return "";
     }
 
+    /** turns a thumbnail string into an absolute http(s) url, or "" (data: urls, blanks and junk cannot be shown by Discord) */
+    private static String absUrl(String u) {
+        if (u == null) return "";
+        u = u.trim();
+        if (u.startsWith("//")) u = "https:" + u;
+        else if (u.startsWith("/")) u = SITE + u;
+        if (!(u.startsWith("http://") || u.startsWith("https://"))) return "";
+        return u.length() > 480 ? "" : u;
+    }
+
+    /** the real cover of the playing song: key part 3 (the song's own thumbnail), then the url the app sent */
+    private static String keyThumb() {
+        try { String[] p = pKey.split("\\|", -1); if (p.length > 2) return absUrl(p[2]); } catch (Throwable ignore) {}
+        return "";
+    }
+
     private static void push() {
         if (!ready) return;
         if (pTitle.isEmpty() || !pPlaying) {
@@ -156,16 +172,17 @@ public final class DiscordPresence {
         long now = System.currentTimeMillis();
         if (!song.equals(seenSong)) { seenSong = song; songSeenAt = now; }
 
-        // cover: YouTube thumbnail > cover sent by the app > the last good cover of THIS song > (only at the very end) the app logo
+        // cover priority: YouTube thumbnail > the song's own thumbnail (key) > url sent by the app > last good cover of THIS song > app logo (last resort)
         String img = "";
         if (!id.isEmpty()) img = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
-        else if (pImage.startsWith("http")) img = pImage;
+        if (img.isEmpty()) img = keyThumb();
+        if (img.isEmpty()) img = absUrl(pImage);
         if (!img.isEmpty()) { goodSong = song; goodImg = img; }
-        else if (song.equals(goodSong) && !goodImg.isEmpty()) img = goodImg;   // pause/play: keep the real picture
+        else if (song.equals(goodSong) && !goodImg.isEmpty()) img = goodImg;   // never fall back to the logo once this song had a real cover
         else img = SITE + "/static/pwa/icon-512.png";
 
         boolean fallback = img.endsWith("/static/pwa/icon-512.png");
-        boolean seeked = Math.abs(start - lastStart) > 2500;   // small jitter of the position is NOT a seek
+        boolean seeked = Math.abs(start - lastStart) > 3000;   // small jitter of the position is NOT a seek
         String key = song + "\u0001" + img;
         if (key.equals(sentKey) && !seeked) return;
 
@@ -180,6 +197,7 @@ public final class DiscordPresence {
             if (!pendingPush) { pendingPush = true; H.postDelayed(PUSH_LATER, 700); }
             return;
         }
+        if (fallback && !pendingPush) { pendingPush = true; H.postDelayed(PUSH_LATER, 2500); }   // cover may still arrive: look again
         sentKey = key; lastSendAt = now; lastStart = start;
         String link = "";
         if (!id.isEmpty()) {
