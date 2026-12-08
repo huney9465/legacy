@@ -320,6 +320,26 @@ try {
       i.src = i.src.replace(/\/(maxresdefault|hq720|hqdefault|sddefault)\.jpg/, '/mqdefault.jpg');
   }, true);
 } catch (e) {}
+/* fix: song covers drawn as CSS background-image have no onerror, so a missing picture (hq720 / maxres do not exist for many videos, or the
+   server picture failed once) stayed EMPTY. Every cover is probed once; a bad one gets the next best picture. */
+const COVOK = new Map();
+const covProbe = u => { if (COVOK.has(u)) return COVOK.get(u); const p = new Promise(res => { const i = new Image(); i.onload = () => res(i.naturalWidth > 120); i.onerror = () => res(false); i.src = u }); COVOK.set(u, p); if (COVOK.size > 400) COVOK.delete(COVOK.keys().next().value); return p };
+async function coverFix() {
+  try {
+    document.querySelectorAll('[style*="background-image"]').forEach(async el => {
+      const m = /url\(["']?([^"')]+)["']?\)/.exec(el.style.backgroundImage || ''); if (!m) return;
+      const u = m[1]; if (el._cf === u || /^(data:|blob:)/i.test(u) || /icon-(192|512)\.png|\/static\/badges\//.test(u)) return; el._cf = u;
+      if (await covProbe(u)) return;
+      const y = /\/vi\/([\w-]{11})\//.exec(u);
+      if (y) { for (const q of ['hqdefault', 'mqdefault', 'sddefault', 'default']) { const c = ytThumb(y[1], q); if (c !== u && await covProbe(c)) { if (el.style.backgroundImage.includes(u)) el.style.backgroundImage = `url('${c}')`; el._cf = c; return } } }
+      COVOK.delete(u); await new Promise(r => setTimeout(r, 1500));          // one more try (a short network hiccup), then the app icon
+      if (await covProbe(u)) { if (el.style.backgroundImage.includes(u)) el.style.backgroundImage = `url('${u}')`; return }
+      if (el.style.backgroundImage.includes(u)) el.style.backgroundImage = "url('/static/pwa/icon-192.png')";
+    });
+  } catch (e) {}
+}
+{ let covT = 0; const kick = () => { if (covT) return; covT = setTimeout(() => { covT = 0; coverFix() }, 600) };
+  try { new MutationObserver(kick).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] }); kick() } catch (e) {} }
 const fixUrl = u => { if (!u || u === 'null' || u === 'undefined') return null; u = noMt(String(u).trim()); if (!u) return null; if (/^(data:|blob:)/i.test(u)) return u; if (/^https?:/i.test(u)) return withMt(u); if (u.startsWith('//')) return withMt(location.protocol + u); return withMt((NAT || location.origin) + (u.startsWith('/') ? '' : '/') + u) };
 /* v23.8-fix2 (BUG 3 - the white square in the notification / lock-screen card).
    The native side was given the cover URL with the media token STRIPPED (`noMt`), so its own download got
@@ -2440,7 +2460,7 @@ function search(prefill) {
   <div class="chips" id="chips">${CHIPS.map(([n]) => `<button class="chip${S.chips.has(n) ? ' on' : ''}" data-a="chip" data-n="${n}">${n}</button>`).join('')}</div>
   <div id="res">${idleHtml()}</div>`;
   const inp = $('#q'); if (prefill) inp.value = prefill; else inp.focus();
-  sugLoad().catch(() => {}); idleFill();
+  sugLoad().catch(() => {}); idleFill(); geoLoad();
   inp.addEventListener('input', () => { clearTimeout(st); st = setTimeout(run, inp.value.trim().length < 2 ? 40 : 450) });   // fix: wait until typing pauses (was 170 ms -> too many searches -> server 429)
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') { clearTimeout(st); run() } });
   if (prefill || (S.chips.size && !S.chips.has('Recently Played'))) run();
@@ -2461,6 +2481,35 @@ async function searchApi(v, my, sq) {
     }
   }
 }
+/* fix: search results follow where the person is. India: the state's own language first (Punjab -> Punjabi), then Hindi, then English, then the rest.
+   The place comes from the internet address (country + state, cached 7 days); nothing is asked from the person. */
+const GEO = { cc: '', st: '', lang: '', p: null, order: null };
+const ST2L = { punjab: 'pa', chandigarh: 'pa', haryana: 'hr', gujarat: 'gu', maharashtra: 'mr', 'west bengal': 'bn', 'tamil nadu': 'ta', kerala: 'ml', telangana: 'te', 'andhra pradesh': 'te', bihar: 'bh', jharkhand: 'bh' };
+function geoSet(cc, st) {
+  GEO.cc = String(cc || '').toUpperCase(); GEO.st = String(st || ''); GEO.lang = ST2L[GEO.st.toLowerCase()] || '';
+  GEO.order = GEO.cc === 'IN' ? [GEO.lang, 'hi', 'en'].filter((x, i, r) => x && r.indexOf(x) === i) : null;
+}
+function geoLoad() {
+  if (GEO.p) return GEO.p;
+  return GEO.p = (async () => {
+    try { const c = JSON.parse(store.get('lm-geo') || 'null'); if (c && c.cc && Date.now() - c.t < 7 * 864e5) { geoSet(c.cc, c.st); return } } catch (e) {}
+    try {
+      const r = await Promise.race([fetch('https://ipwho.is/?fields=success,country_code,region'), new Promise((_, rj) => setTimeout(() => rj(new Error('t')), 4000))]);
+      const j = await r.json();
+      if (j && j.success !== false && j.country_code) { geoSet(j.country_code, j.region); store.set('lm-geo', JSON.stringify({ t: Date.now(), cc: j.country_code, st: j.region || '' })); return }
+    } catch (e) {}
+    try { if (/Asia\/(Kolkata|Calcutta)/.test(Intl.DateTimeFormat().resolvedOptions().timeZone)) geoSet('IN', '') } catch (e) {}
+  })();
+}
+function langSort(list, txt) {
+  const ord = GEO.order; if (!ord || !txt || !list.length) return list;
+  if (tLang({ title: txt, author: '' }) === 'en') return list;           // an English name was typed: keep the normal order
+  const tk = txt.toLowerCase().split(/\s+/).filter(w => w.length > 1), enI = ord.indexOf('en');
+  const rel = x => { if (!tk.length) return true; const s = (String(x.title || '') + ' ' + String(x.author || '')).toLowerCase(); return tk.filter(w => s.includes(w)).length / tk.length >= .5 };
+  const tier = x => { const l = tLang(x), k = ord.indexOf(l); return k >= 0 ? k : (l === '?' ? enI : ord.length) };
+  const rows = list.map((x, i) => ({ x, i, r: rel(x), k: tier(x) }));
+  return rows.filter(e => e.r).sort((a, b) => a.k - b.k || a.i - b.i).concat(rows.filter(e => !e.r)).map(e => e.x);
+}
 async function run() {
   const inp = $('#q'); if (!inp) return;
   const txt = inp.value.trim(), sq = ++SQ;   // v24: every search gets a number, so a slow OLD answer can never overwrite a newer one
@@ -2476,9 +2525,21 @@ async function run() {
     const d = await searchApi(v, my, sq); if (my !== RT || sq !== SQ) return;
     await sugP; if (my !== RT || sq !== SQ) return;
     clearTimeout(S.evS); if (v.length > 1) S.evS = setTimeout(() => ev('search', { title: v }), 2500);
-    L.search = arr(d.songs).map(nt); S.ctx = v; const arts = arr(d.artists).filter(a => a && a.name).slice(0, 8);
+    let songsAll = arr(d.songs).map(nt);
+    try {   // fix: in a regional state also ask for the local-language version of the search ("OG" -> "OG punjabi") so that song is really in the list
+      await Promise.race([geoLoad(), new Promise(r => setTimeout(r, 1500))]);
+      if (my !== RT || sq !== SQ) return;
+      const lg = GEO.lang, ql = tLang({ title: txt, author: '' });
+      if (txt && lg && lg !== 'hi' && TLN[lg] && ql === '?' && !CHIPS.some(([n]) => S.chips.has(n))) {
+        const d2 = await searchApi(v + ' ' + TLN[lg], my, sq).catch(() => null);
+        if (my !== RT || sq !== SQ) return;
+        if (d2) { const seenU = new Set(songsAll.map(x => x.uri)); songsAll = songsAll.concat(arr(d2.songs).map(nt).filter(x => !seenU.has(x.uri))) }
+      }
+    } catch (e) {}
+    L.search = songsAll; S.ctx = v; const arts = arr(d.artists).filter(a => a && a.name).slice(0, 8);
     if (txt) { const rq = jget('lm-rq', []).filter(x => x !== txt); rq.unshift(txt); store.set('lm-rq', JSON.stringify(rq.slice(0, 8))) }
     const ranked = rankSearch(L.search, v, arts);          // v23: the singer's official song first, covers / remixes / fan uploads underneath
+    ranked.main = langSort(ranked.main, txt); ranked.other = langSort(ranked.other, txt);
     L.search = ranked.main.concat(ranked.other);
     const mainH = ranked.main.map((x, i) => songRow('search', i, x, moreBtn('search', i))).join(''),
       othH = ranked.other.map((x, i) => songRow('search', ranked.main.length + i, x, moreBtn('search', ranked.main.length + i))).join('');
@@ -2962,7 +3023,7 @@ async function lyricsFallback(t) {
   if (parts.length >= 2) { const a2 = strip(parts[0].split(/[,&]|\bfeat\b|\bft\b/i)[0]), s2 = strip(parts.slice(1).join(' - ')); if (a2 && s2) { title = s2; art_ = a2 } }
   const dur = Math.round((t.duration || 0) / 1000), eu = encodeURIComponent;
   const tm = (u, ms) => Promise.race([fetch(u).then(r => r.ok ? r.json() : null), new Promise((_, rj) => setTimeout(() => rj(new Error('t')), ms || 5500))]).catch(() => null);
-  const pick = a => { if (!Array.isArray(a) || !a.length) return null; const ok = a.filter(x => !dur || !x.duration || Math.abs(x.duration - dur) <= 8); const pool = ok.length ? ok : a; return pool.find(x => x.syncedLyrics) || pool.find(x => x.plainLyrics) || null };
+  const pick = a => { if (!Array.isArray(a) || !a.length) return null; const dd = x => (dur && x.duration) ? Math.abs(x.duration - dur) : 999; const ok = a.filter(x => !dur || !x.duration || dd(x) <= 8); const pool = (ok.length ? ok : a).slice().sort((x, y) => dd(x) - dd(y)); return pool.find(x => x.syncedLyrics) || pool.find(x => x.plainLyrics) || null };   // fix: the lyrics of the recording whose LENGTH is closest to this song (a different cut = lines drift)
   const mk = d => { let lines = lyAutoSync(parseLrc(d.syncedLyrics || ''), d.duration, dur); const plain = d.plainLyrics || lines.map(l => l.x).join('\n'), pn = plain.split('\n').filter(x => x.trim()).length; if (lines.length && pn > 8 && lines.length < pn * .6) lines = []; return { lines, plain } };   // v24.3: a timed list that misses a big part of the song -> show the full text instead
   // v24: every lrclib question is asked AT THE SAME TIME (before: one after another, up to 7 s each)
   const getP = tm(`https://lrclib.net/api/get?track_name=${eu(title)}&artist_name=${eu(art_)}${dur ? '&duration=' + dur : ''}`, 5000);
@@ -3292,9 +3353,9 @@ const cleanT = s => String(s || '').replace(/\(.*?\)|\[.*?\]|official.*|lyric.*|
 function lyAutoSync(lines, lrcDur, trackDur) {
   try {
     if (!lines || !lines.length || !(lrcDur > 30) || !(trackDur > 30)) return lines;
-    const diff = trackDur - lrcDur, ad = Math.abs(diff); if (ad < 2) return lines;
+    const diff = trackDur - lrcDur, ad = Math.abs(diff); if (ad < 3.5) return lines;   // fix: a small length difference is NOT shifted (the shift guessed wrong and made the lines run early/late)
     const k = trackDur / lrcDur;
-    if (ad <= 20) return lines.map(l => ({ t: Math.max(0, Math.round((l.t + diff) * 100) / 100), x: l.x }));
+    if (ad <= 20) return diff > 0 ? lines.map(l => ({ t: Math.max(0, Math.round((l.t + diff) * 100) / 100), x: l.x })) : lines;   // fix: only a LONGER video (extra intro) shifts the lines later; a shorter one never pulls them earlier (that was the "lyrics come before the tune" bug)
     if (k > .75 && k < 1.33) return lines.map(l => ({ t: Math.round(l.t * k * 100) / 100, x: l.x }));
   } catch (e) {}
   return lines;
@@ -3354,7 +3415,7 @@ async function lyricsLoad(t) {
 }
 // FIX: Lyrics sync — subtract a small lookahead offset (0.35 s) so the
 //      highlighted line matches what the ear hears, not what arrived early.
-const LY_OFFSET_S = -0.3;   // v25: lyrics were running behind the song -> now a touch ahead (was +0.35 s late)
+const LY_OFFSET_S = -0.1;   // fix: was -0.3 (lines came 0.3 s before the voice)   // v25: lyrics were running behind the song -> now a touch ahead (was +0.35 s late)
 const lyIdx = posMs => { const s = posMs / 1000 - LY_OFFSET_S - (LY.adj || 0); let i = LY.lines.length - 1; while (i >= 0 && LY.lines[i].t > s) i--; return i };
 /* v24: word by word. A synced line only has ONE time (when it starts), so the words inside it are spread over the time the line is really sung
    (by word length, never longer than ~0.1 s per letter). Before the first line starts, nothing is lit (intro / music only). */
