@@ -722,6 +722,7 @@ public final class MainActivity extends AppCompatActivity {
         super.onCreate(bundle);
         sAct = this;
         sApp = getApplicationContext();
+        try { DiscordPresence.attach(this); } catch (Throwable ignore) { }   // Discord Rich Presence (optional)
         if (sWeb == null) {
             buildWeb();
             if (bundle != null) {
@@ -765,6 +766,7 @@ public final class MainActivity extends AppCompatActivity {
 
     @Override // androidx.appcompat.app.AppCompatActivity, androidx.fragment.app.FragmentActivity, android.app.Activity
     protected void onDestroy() {
+        try { DiscordPresence.detach(this); } catch (Throwable ignore) { }
         if (this.updateDone != null) {
             try {
                 unregisterReceiver(this.updateDone);
