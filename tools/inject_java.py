@@ -78,17 +78,35 @@ def fetch_any(name, urls, min_size=10_000):
     if os.path.exists(p) and os.path.getsize(p) > min_size:
         return p
     os.makedirs(TOOLS, exist_ok=True)
+    vend = os.path.join(ROOT, "tools", "vendor", name)   # v25.16: a copy committed in the repo is used first (no download at all)
+    if os.path.exists(vend) and os.path.getsize(vend) > min_size:
+        shutil.copy(vend, p)
+        print("using", vend, flush=True)
+        return p
     last = None
+    # v25.16: Maven Central answers 429 (too many requests) to CI runners. Try the same file on other Maven Central mirrors,
+    # send a normal User-Agent, and wait a little between rounds.
+    import time
+    MIRRORS = ["https://maven-central.storage-download.googleapis.com/maven2/", "https://repo.maven.apache.org/maven2/",
+               "https://maven.aliyun.com/repository/central/"]
+    all_urls = []
     for u in urls:
-        for i in range(2):
+        all_urls.append(u)
+        if u.startswith("https://repo1.maven.org/maven2/"):
+            all_urls += [m + u[len("https://repo1.maven.org/maven2/"):] for m in MIRRORS]
+    for rnd in range(4):
+        for u in all_urls:
             try:
                 print("downloading", u, flush=True)
-                urllib.request.urlretrieve(u, p)
+                req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) LegacyMusicBuild/1.0"})
+                with urllib.request.urlopen(req, timeout=120) as r, open(p, "wb") as f:
+                    shutil.copyfileobj(r, f)
                 if os.path.getsize(p) > min_size:
                     return p
             except Exception as e:
                 last = e
                 print("retry/next:", e, flush=True)
+        time.sleep(10 * (rnd + 1))
     sys.exit(f"could not download {name}: {last}")
 
 
@@ -208,6 +226,9 @@ if "MediaButtonRx" not in t:
           '\n            </intent-filter>\n        </receiver>')
     m = re.search(r'<service\b[^>]*android:name="com\.legacymusic\.app\.PlaybackService"[^>]*?/>', t)
     t = t[:m.end()] + rx + t[m.end():]
+PRES_LIBS = sorted(glob.glob(os.path.join(ROOT, "build", "presence", "*", "*.so")))   # v25.16: Discord presence libs (optional)
+if PRES_LIBS and 'android:extractNativeLibs="false"' in t:
+    t = t.replace('android:extractNativeLibs="false"', 'android:extractNativeLibs="true"')   # libs are unpacked at install -> no zip alignment trouble
 open(mp, "w", encoding="utf-8").write(t)
 rebuilt = os.path.join(WORK, "rebuilt.apk")
 run(["java", "-jar", apktool, "b", "-f", "-o", rebuilt, dec])
@@ -236,6 +257,13 @@ with zipfile.ZipFile(APK_IN) as zin, zipfile.ZipFile(tmp, "w") as zout:
             put(i2, data)
         else:
             put(info, data)
+if PRES_LIBS:
+    with zipfile.ZipFile(tmp, "a") as zout:
+        for f in PRES_LIBS:
+            abi = os.path.basename(os.path.dirname(f))
+            zi = zipfile.ZipInfo(f"lib/{abi}/{os.path.basename(f)}", (2026, 1, 1, 0, 0, 0)); zi.compress_type = zipfile.ZIP_DEFLATED
+            zout.writestr(zi, open(f, "rb").read())
+    print("presence libs added:", [os.path.relpath(f, ROOT) for f in PRES_LIBS])
 os.replace(tmp, APK_OUT)
 with zipfile.ZipFile(APK_OUT) as z:
     assert z.testzip() is None
