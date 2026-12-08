@@ -1356,6 +1356,7 @@ public final class PlaybackService extends Service {
                 mediaSessionCompat.setMetadata(putLong.build());
             }
             mediaSessionCompat.setPlaybackState(new PlaybackStateCompat.Builder().setActions(823L).setState(this.playing ? 3 : 2, this.posMs, this.speed).build());
+            DiscordPresence.update(this, this.title, this.artist, this.artUrl, this.playing, this.durMs, this.posMs);   // Discord "Listening to" status
         } catch (Exception e) {
             Log.w(TAG, "publishSession failed", e);
         }
