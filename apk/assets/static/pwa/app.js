@@ -2441,9 +2441,25 @@ function search(prefill) {
   <div id="res">${idleHtml()}</div>`;
   const inp = $('#q'); if (prefill) inp.value = prefill; else inp.focus();
   sugLoad().catch(() => {}); idleFill();
-  inp.addEventListener('input', () => { clearTimeout(st); st = setTimeout(run, inp.value.trim().length < 2 ? 40 : 170) });
+  inp.addEventListener('input', () => { clearTimeout(st); st = setTimeout(run, inp.value.trim().length < 2 ? 40 : 450) });   // fix: wait until typing pauses (was 170 ms -> too many searches -> server 429)
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') { clearTimeout(st); run() } });
   if (prefill || (S.chips.size && !S.chips.has('Recently Played'))) run();
+}
+/* fix: search cache + automatic retry when the server says 429 "too many searches" (the user sees the results instead of an error) */
+const SCACHE = new Map();
+async function searchApi(v, my, sq) {
+  const hit = SCACHE.get(v); if (hit && Date.now() - hit.t < 300000) return hit.d;
+  for (let at = 0; ; at++) {
+    try {
+      const d = await api('/api/music/search?query=' + encodeURIComponent(v));
+      SCACHE.set(v, { t: Date.now(), d }); if (SCACHE.size > 40) SCACHE.delete(SCACHE.keys().next().value);
+      return d;
+    } catch (e) {
+      if (e.status !== 429 || at >= 3) throw e;
+      await new Promise(r => setTimeout(r, 2500 * (at + 1)));
+      if (my !== RT || sq !== SQ) throw e;   // a newer search took over - stop quietly
+    }
+  }
 }
 async function run() {
   const inp = $('#q'); if (!inp) return;
@@ -2457,7 +2473,7 @@ async function run() {
   const my = RT, R = $('#res'); R.innerHTML = (txt ? quickSug(txt) : '') + skel(txt ? 3 : 6);
   const sugP = Promise.race([sugLoad().catch(() => SUG.pls), new Promise(r => setTimeout(() => r(SUG.pls), 1800))]);
   try {
-    const d = await api('/api/music/search?query=' + encodeURIComponent(v)); if (my !== RT || sq !== SQ) return;
+    const d = await searchApi(v, my, sq); if (my !== RT || sq !== SQ) return;
     await sugP; if (my !== RT || sq !== SQ) return;
     clearTimeout(S.evS); if (v.length > 1) S.evS = setTimeout(() => ev('search', { title: v }), 2500);
     L.search = arr(d.songs).map(nt); S.ctx = v; const arts = arr(d.artists).filter(a => a && a.name).slice(0, 8);
