@@ -13,7 +13,7 @@ import android.widget.Toast;
 public final class DiscordPresence {
     private static final String TAG = "LMPresence";
     /** false = users never see any message. Set to true ONLY in a test build for yourself (small "Discord: ..." messages show where it stops). */
-    private static final boolean DEBUG = false;
+    private static final boolean DEBUG = true;
     public static final long APP_ID = 1522619721659318353L;
     private static final Handler H = new Handler(Looper.getMainLooper());
     private static boolean ok = false, inited = false, ready = false, authRunning = false, ticking = false;
