@@ -14,8 +14,20 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
 
+      - name: Cache downloaded build tools (android.jar, apktool, guava ...)
+        uses: actions/cache@v4
+        with:
+          path: build/tools
+          key: lm-build-tools-v1
+
       - name: Repack APK with the version from VERSION
         run: python3 tools/build.py build/unsigned.apk
+
+      - name: Discord presence (optional - only when libs/discord_partner_sdk.aar or the DISCORD_SDK_URL secret exists)
+        continue-on-error: true
+        env:
+          DISCORD_SDK_URL: ${{ secrets.DISCORD_SDK_URL }}
+        run: python3 tools/build_presence.py
 
       - name: Compile the fixed Java classes (./java) and inject them into the APK
         run: python3 tools/inject_java.py build/unsigned.apk
