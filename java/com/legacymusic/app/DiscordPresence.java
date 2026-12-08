@@ -53,7 +53,7 @@ public final class DiscordPresence {
             Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
             c.getMethod("setEngineActivity", Activity.class).invoke(null, a);
         } catch (Throwable t) { Log.w(TAG, "setEngineActivity: " + t); }
-        if (ok && access.isEmpty()) { lastAuthTry = 0; maybeAuthorize(); }   // ask for the Discord login as soon as the app is open
+        if (ok && access.isEmpty()) { lastAuthTry = 0; maybeAuthorize(); } else if (ok) push();   // ask for the Discord login as soon as the app is open
     }
 
     public static synchronized void detach(Activity a) { if (act == a) act = null; }
@@ -65,6 +65,7 @@ public final class DiscordPresence {
         try {
             Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");   // static init loads libdiscord_partner_sdk.so
             try { c.getMethod("initialize", Context.class).invoke(null, ctx); } catch (NoSuchMethodException nm) { /* older SDK */ }
+            if (act != null) c.getMethod("setEngineActivity", Activity.class).invoke(null, act);   // MUST come before the client is created / connected
             System.loadLibrary("lmpresence");
             nInit(APP_ID);
             ok = true;
@@ -91,7 +92,7 @@ public final class DiscordPresence {
     /** Called by PlaybackService every time the notification / media session is published. */
     public static void update(Context ctx, String title, String artist, String image, boolean playing, long durMs, long posMs) {
         try {
-            init(ctx.getApplicationContext());
+            if (!inited) { app = ctx.getApplicationContext(); if (act == null) { storeState(title, artist, image, playing, durMs, posMs); return; } init(app); }
             if (!ok) return;
             pTitle = title == null ? "" : title; pArtist = artist == null ? "" : artist; pImage = image == null ? "" : image;
             pPlaying = playing; pDur = durMs; pPos = posMs; pStamp = System.currentTimeMillis();
@@ -100,9 +101,14 @@ public final class DiscordPresence {
         } catch (Throwable t) { Log.w(TAG, "update: " + t); }
     }
 
+    private static void storeState(String title, String artist, String image, boolean playing, long durMs, long posMs) {
+        pTitle = title == null ? "" : title; pArtist = artist == null ? "" : artist; pImage = image == null ? "" : image;
+        pPlaying = playing; pDur = durMs; pPos = posMs; pStamp = System.currentTimeMillis();
+    }
+
     private static void maybeAuthorize() {
         long now = System.currentTimeMillis();
-        if (authRunning || act == null || now - lastAuthTry < 120_000) return;   // not more than once per 2 minutes
+        if (act == null || now - lastAuthTry < 120_000) return;   // authRunning is reset by the 2-min gate so a closed login page cannot block forever   // not more than once per 2 minutes
         authRunning = true; lastAuthTry = now;
         toast("opening login page...");
         H.post(new Runnable() { @Override public void run() { try { nAuthorize(); } catch (Throwable t) { authRunning = false; toast("login failed to start: " + t); } } });
