@@ -6,11 +6,14 @@ import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.widget.Toast;
 
 /** Discord Rich Presence ("Listening to <song> - <artist>" on the user's Discord profile) through the Discord Social SDK.
  *  Everything is wrapped in try/catch: if the SDK libs are not in the APK the music app works exactly as before. */
 public final class DiscordPresence {
     private static final String TAG = "LMPresence";
+    /** false = users never see any message. Set to true ONLY in a test build for yourself (small "Discord: ..." messages show where it stops). */
+    private static final boolean DEBUG = false;
     public static final long APP_ID = 1522619721659318353L;
     private static final Handler H = new Handler(Looper.getMainLooper());
     private static boolean ok = false, inited = false, ready = false, authRunning = false, ticking = false;
@@ -33,6 +36,13 @@ public final class DiscordPresence {
 
     private DiscordPresence() {}
 
+    private static void toast(final String msg) {
+        if (!DEBUG || app == null) return;
+        H.post(new Runnable() { @Override public void run() {
+            try { Toast.makeText(app, "Discord: " + msg, Toast.LENGTH_LONG).show(); } catch (Throwable ignore) {}
+        } });
+    }
+
     private static SharedPreferences sp() { return app.getSharedPreferences("lm_discord", Context.MODE_PRIVATE); }
 
     /** Called from MainActivity.onCreate - the Activity is needed to open the Discord login page. */
@@ -43,6 +53,7 @@ public final class DiscordPresence {
             Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
             c.getMethod("setEngineActivity", Activity.class).invoke(null, a);
         } catch (Throwable t) { Log.w(TAG, "setEngineActivity: " + t); }
+        if (ok && access.isEmpty()) { lastAuthTry = 0; maybeAuthorize(); }   // ask for the Discord login as soon as the app is open
     }
 
     public static synchronized void detach(Activity a) { if (act == a) act = null; }
@@ -62,9 +73,11 @@ public final class DiscordPresence {
             if (!access.isEmpty()) nConnect(access);
             if (!ticking) { ticking = true; H.post(TICK); }
             Log.i(TAG, "Discord presence ready (token saved: " + !access.isEmpty() + ")");
+            toast(access.isEmpty() ? "SDK loaded - login needed" : "SDK loaded - connecting");
         } catch (Throwable t) {
             ok = false;
             Log.w(TAG, "Discord presence is not available in this build: " + t);
+            toast("NOT in this APK (" + t.getClass().getSimpleName() + ") - check the build log");
         }
     }
 
@@ -91,7 +104,8 @@ public final class DiscordPresence {
         long now = System.currentTimeMillis();
         if (authRunning || act == null || now - lastAuthTry < 120_000) return;   // not more than once per 2 minutes
         authRunning = true; lastAuthTry = now;
-        H.post(new Runnable() { @Override public void run() { try { nAuthorize(); } catch (Throwable t) { authRunning = false; } } });
+        toast("opening login page...");
+        H.post(new Runnable() { @Override public void run() { try { nAuthorize(); } catch (Throwable t) { authRunning = false; toast("login failed to start: " + t); } } });
     }
 
     private static void push() {
@@ -111,11 +125,14 @@ public final class DiscordPresence {
     // ---- called from native ----
     public static void onStatus(String a, String b, long status) {
         ready = status == 3;
-        Log.i(TAG, "client status " + status);
+        Log.i(TAG, "client status " + status + " error " + a);
+        if (ready) toast("connected - status will show");
+        else if (a != null && !a.isEmpty() && !"0".equals(a)) toast("connection error " + a + " (status " + status + ")");
         if (ready) { sentKey = ""; push(); }
     }
     public static void onToken(String acc, String ref, long expiresIn) {
         authRunning = false;
+        toast("login OK");
         access = acc; refresh = ref;
         sp().edit().putString("access", acc).putString("refresh", ref).apply();
         nConnect(acc);
@@ -123,6 +140,7 @@ public final class DiscordPresence {
     public static void onAuthFail(String why, String b, long isRefresh) {
         authRunning = false;
         Log.w(TAG, "auth failed: " + why);
+        toast("login failed: " + why);
         if (isRefresh == 1) { access = ""; sp().edit().remove("access").apply(); }
     }
     public static void onExpired(String a, String b, long n) {
