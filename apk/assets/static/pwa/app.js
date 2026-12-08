@@ -814,10 +814,11 @@ function aqPick() {
   const m = aqSpeed();
   let t = m >= 25 ? 4 : m >= 12 ? 3 : m >= 4 ? 2 : m >= 1 ? 1 : 0;
   const cap = aqRamCap(); if (t > cap) t = cap;
+  if (!isPrem() && t > 1) t = 1;   // free users: at most 'Low' (128 kbps); Premium / Admin / Owner keep the full range
   if (dsOn()) t = 0;            // the Data saver switch always wins
   return t;
 }
-function aqTier() { const man = aqManual(); if (man >= 0) return man; if (AQ_TIER < 0) AQ_TIER = aqPick(); return AQ_TIER }
+function aqTier() { const man = aqManual(); if (man >= 0) return isPrem() ? man : Math.min(man, 1); if (AQ_TIER < 0) AQ_TIER = aqPick(); return AQ_TIER }
 const aqName = () => AQ_T[aqTier()].n + ' \u00b7 ' + AQ_T[aqTier()].br + ' kbps';
 const aqLabel = () => {
   const man = aqManual(), s = AQ_MBPS ? (AQ_MBPS >= 10 ? AQ_MBPS.toFixed(0) : AQ_MBPS.toFixed(1)) + ' Mbps' : 'speed not measured yet';
@@ -2066,7 +2067,8 @@ function getPremium() {
   if (bridge && bridge.open) bridge.open(url); else window.open(url, '_blank');   // the Android app hands https links to the Discord app (or the browser)
 }
 function premiumSheet(why) {
-  sheet(`<h3>${ic('crown', 'gold')} Premium feature</h3><p class="sub">${esc(why)}</p><ul class="perks"><li>Create & edit your own playlists</li><li>Collaborative playlists with friends</li><li>Download songs and listen offline</li><li>Lock playlists, add covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li></ul>
+  sheet(`<h3>${ic('crown', 'gold')} Premium feature</h3><p class="sub">${esc(why)}</p><ul class="perks"><li>Create & edit your own playlists</li><li>Collaborative playlists with friends</li><li>Download songs and listen offline</li><li>Lock playlists, add covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li><li>Clearer, richer sound</li></ul>
+  <p class="sub"><b>₹50 / month</b> &nbsp;·&nbsp; <b>₹100 for 2 months</b></p>
   <div class="actions"><button class="btn" data-a="get-premium">Get Premium</button><button class="btn ghost" data-a="close-sheet">Not now</button></div>`);
 }
 
@@ -2085,6 +2087,36 @@ function checkPremiumExpiry() {
     }
   }).catch(() => {});
 }
+
+/* ───────── premium removed / cancelled while the app is open (or between two launches) ─────────
+   The role is re-read from the server when the app comes to the front and every 5 minutes. The moment Premium is gone:
+   the sound goes back to the normal (softer) one, the quality tier is capped, the offline downloads on this phone are deleted
+   and the screen is refreshed. (Playlists are handled by the server.) */
+let ROLE_BUSY = 0;
+async function syncRole() {
+  if (ROLE_BUSY || S.offline || !navigator.onLine || !S.cfg) return;
+  ROLE_BUSY = 1;
+  try {
+    const was = isPrem(), cfg = await api('/api/app/config');
+    if (!cfg || typeof cfg !== 'object') return;
+    S.cfg = cfg; store.set('lm-cfg', JSON.stringify(cfg));
+    if (was && !isPrem()) {
+      try { AQ_TIER = -1 } catch (e) {}
+      try { fxPush() } catch (e) {}
+      try { const l = await dlMeta(); for (const x of l) await dlRemove(x.id) } catch (e) {}
+      try { refreshTopAv() } catch (e) {}
+      toast('Your Premium has ended. Sound, downloads and playlist features are back to Free.');
+      try { route() } catch (e) {}
+    } else if (!was && isPrem()) {
+      try { AQ_TIER = -1 } catch (e) {}
+      try { fxPush() } catch (e) {}
+      try { refreshTopAv() } catch (e) {}
+      try { route() } catch (e) {}
+    }
+  } catch (e) {} finally { ROLE_BUSY = 0 }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncRole() });
+setInterval(syncRole, 5 * 60 * 1000);
 
 /* ───────── update system ───────── */
 let updShown = '', autoTried = '';
@@ -2803,11 +2835,11 @@ async function you() {
   let est = ''; try { const e = await navigator.storage.estimate(); est = ' · ' + Math.round((e.usage || 0) / 1048576) + ' MB used' } catch (e) {}
   view.innerHTML = installHero('sm') + `<div class="box" style="display:flex;gap:14px;align-items:center"><span class="av" style="width:64px;height:64px;${bgi(m.avatar)}"${canEdit ? ' data-a="edit-profile"' : ''}>${tick(role)}</span><div style="flex:1;min-width:0"><h3 class="nm">${tick(role)}${esc(m.username)}</h3><span class="sub">${S.prof && S.prof.username ? '@' + esc(S.prof.username) + ' · ' : ''}${roleName(role)} · ${prov()} login</span></div>${canEdit ? '<button class="btn sm ghost" data-a="edit-profile">Edit</button>' : ''}</div>
   <div class="box prem"><h3>${ic('crown', 'gold')} Premium</h3>${isPrem() ? '<span class="sub">You have Premium. Thank you!</span><div id="prem-exp" class="sub"></div>' : '<span class="sub">Create playlists, collaborative playlists, download songs and get the Premium tick.</span>'}
-  <ul class="perks"><li>Create & edit playlists</li><li>Collaborative playlists with friends</li><li>Download songs, listen offline</li><li>Lock playlists, covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li><li>Public playlists stay public</li></ul>${isPrem() ? '' : '<div class="actions"><button class="btn" data-a="get-premium">Get Premium</button></div>'}</div>
+  <ul class="perks"><li>Create & edit playlists</li><li>Collaborative playlists with friends</li><li>Download songs, listen offline</li><li>Lock playlists, covers & banners</li><li>Unlimited liked songs</li><li>Premium tick next to your name</li><li>Public playlists stay public</li><li>Clearer, richer sound</li></ul>${isPrem() ? '' : '<p class="sub"><b>₹50 / month</b> &nbsp;·&nbsp; <b>₹100 for 2 months</b></p>'}${isPrem() ? '' : '<div class="actions"><button class="btn" data-a="get-premium">Get Premium</button></div>'}</div>
   <div class="box"><h3>Look & feel</h3><div class="seg" id="themes">${[['auto', 'Auto'], ['dark', 'Dark'], ['light', 'White'], ['amoled', 'AMOLED']].map(([k, n]) => `<button data-a="theme" data-k="${k}" class="${th === k ? 'on' : ''}">${n}</button>`).join('')}</div>
     <div class="setrow" data-a="set-bass"><div>Bass boost<div class="sub">${NATAU ? 'Deep bass stays in the background, the voice stays in front.' : 'Deep, punchy bass. Off = natural bass of the song. Premium also gets cleaner sound'}</div></div>${sw(NATAU ? fxBass() : store.get('lm-bass') === '1')}</div>
     ${NATAU ? `<div class="setrow" id="fx-bprow"><div>Bass power<div class="sub"><b id="fx-bpv">${fxPct()}%</b> &nbsp;110% = full power</div></div><input id="fx-bp" type="range" min="0" max="110" step="5" value="${fxPct()}" style="width:46%;accent-color:#7c6cff"></div>
-    <div class="setrow" data-a="set-clear"><div>Clear voice<div class="sub">Makes the singer clearer in the song (not sharp).</div></div>${sw(fxClear())}</div>` : ''}
+    <div class="setrow" data-a="set-clear"><div>Clear voice ${isPrem() ? '' : ic('crown', 'gold')}<div class="sub">${isPrem() ? 'Makes the singer clearer in the song (not sharp).' : 'Premium: clearer, richer sound (₹50 / month).'}</div></div>${sw(fxClear())}</div>` : ''}
     <div class="setrow" data-a="set-duck"><div>Auto volume (game mode)<div class="sub">Music drops to 35% when you switch to a game or another app, and comes back when you return. Never stops.</div></div>${sw(store.get('lm-duck2') === '1')}</div>
     <div class="setrow" data-a="set-haptic"><div>Vibration feedback</div>${sw(S.haptic)}</div>
     <div class="setrow"><div>Data saver<div class="sub">Automatic - turns on by itself on a slow / 2G / data-saver connection (lower sound quality, small covers) and off again when the network is good.</div></div><span style="font-weight:700;opacity:.7;font-size:13px">${dsOn() ? 'ON' : 'OFF'}</span></div>
@@ -3758,7 +3790,7 @@ document.addEventListener('click', async e => {
   else if (a === 'do-update') applyUpdate();
   else if (a === 'upd-later') { const u = $('#upd'); u.className = ''; u.innerHTML = updBanner(S.upd || {}) }
   else if (a === 'set-bass') { const on = NATAU ? !fxBass() : store.get('lm-bass') !== '1'; store.set('lm-bass', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); if (NATAU) fxPush(); else eqApply() }
-  else if (a === 'set-clear') { const on = !fxClear(); store.set('lm-clear', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); fxPush() }
+  else if (a === 'set-clear') { if (!isPrem()) return premiumSheet('Clear voice and the full-clarity sound are a Premium feature.'); const on = !fxClear(); store.set('lm-clear', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); fxPush() }
   else if (a === 'set-duck') { duckOn = !duckOn; store.set('lm-duck2', duckOn ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', duckOn); duckAuto(); toast(duckOn ? 'Auto volume ON - music dips when you play a game' : 'Auto volume OFF') }
   else if (a === 'set-autoupd') { const on = store.get('lm-autoupd') === '0'; store.set('lm-autoupd', on ? '1' : '0'); el.querySelector('.sw').classList.toggle('on', on); if (on) checkUpdate() }
   else if (a === 'adm-back') { location.hash = '#you' }
@@ -4262,9 +4294,9 @@ document.addEventListener('visibilitychange', () => {
 function fxBass() { const v = store.get('lm-bass'); return v === '1' }   // v25: Bass boost is OFF for every user until they switch it on themselves (Settings -> Bass boost)
 /* v25: one-time reset - the booster starts OFF after this update (users turn it on/off by hand) */
 try { if (store.get('lm-bass-rs25') !== '1') { store.set('lm-bass', '0'); store.set('lm-bass-rs25', '1') } } catch (e) {}
-function fxClear() { const v = store.get('lm-clear'); return v === null || v === '' ? true : v === '1' }
+function fxClear() { if (!isPrem()) return false; const v = store.get('lm-clear'); return v === null || v === '' ? true : v === '1' }   // Clear voice = Premium / Admin / Owner only
 function fxPct() { const v = parseInt(store.get('lm-bassp'), 10); return isFinite(v) ? Math.max(0, Math.min(110, v)) : 85 }
-function fxLvl() { return 70 }   // fixed, a little quieter on purpose: other people's voices stay audible at full phone volume
+function fxLvl() { return isPrem() ? 70 : 60 }   // 70 = full sound (Premium / Admin / Owner), 60 = slightly softer / less clear sound (free users)   // fixed, a little quieter on purpose: other people's voices stay audible at full phone volume
 function fxPush() { try { if (NATAU && bridge && bridge.plFx) bridge.plFx(fxBass() ? 1 : 0, fxPct(), fxClear() ? 1 : 0, fxLvl()) } catch (e) {} }
 document.addEventListener('input', e => {
   const x = e.target; if (!x) return;
