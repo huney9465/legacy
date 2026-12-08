@@ -1,45 +1,132 @@
-#!/usr/bin/env python3
-"""Discord presence step of the build.
+package com.legacymusic.app;
 
-Takes libs/discord_partner_sdk.aar (or downloads it from the DISCORD_SDK_URL secret when the file
-is not in the repo) and unpacks the native libraries into  build/presence/<abi>/*.so .
-tools/inject_java.py then copies those files into the APK as lib/<abi>/*.so
-(and switches extractNativeLibs to true in the manifest).
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
 
-Safe to run when there is no SDK: it prints a note and exits 0, the APK is built without it.
-"""
-import os, shutil, sys, urllib.request, zipfile
+/** Discord Rich Presence ("Listening to <song> - <artist>" on the user's Discord profile) through the Discord Social SDK.
+ *  Everything is wrapped in try/catch: if the SDK libs are not in the APK the music app works exactly as before. */
+public final class DiscordPresence {
+    private static final String TAG = "LMPresence";
+    public static final long APP_ID = 1522619721659318353L;
+    private static final Handler H = new Handler(Looper.getMainLooper());
+    private static boolean ok = false, inited = false, ready = false, authRunning = false, ticking = false;
+    private static long lastAuthTry = 0;
+    private static Context app;
+    private static Activity act;
+    private static String access = "", refresh = "";
+    private static String pTitle = "", pArtist = "", pImage = "";
+    private static boolean pPlaying = false;
+    private static long pDur = 0, pPos = 0, pStamp = 0;
+    private static String sentKey = "";
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AAR = os.path.join(ROOT, "libs", "discord_partner_sdk.aar")
-OUT = os.path.join(ROOT, "build", "presence")
-ABIS = ("arm64-v8a", "armeabi-v7a")
+    private static native void nInit(long appId);
+    private static native void nTick();
+    private static native void nAuthorize();
+    private static native void nRefresh(String refresh);
+    private static native void nConnect(String token);
+    private static native void nSetActivity(String title, String artist, String image, long startMs, long endMs);
+    private static native void nClear();
 
-if not os.path.exists(AAR):
-    url = os.environ.get("DISCORD_SDK_URL", "").strip()
-    if not url:
-        print("No libs/discord_partner_sdk.aar and no DISCORD_SDK_URL secret -> building WITHOUT Discord presence.")
-        sys.exit(0)
-    os.makedirs(os.path.dirname(AAR), exist_ok=True)
-    print("downloading the SDK from DISCORD_SDK_URL ...")
-    urllib.request.urlretrieve(url, AAR)
+    private DiscordPresence() {}
 
-if os.path.getsize(AAR) < 1_000_000 or not zipfile.is_zipfile(AAR):
-    print(f"::warning::{AAR} is not a valid .aar (too small / not a zip) -> building WITHOUT Discord presence.")
-    sys.exit(0)
+    private static SharedPreferences sp() { return app.getSharedPreferences("lm_discord", Context.MODE_PRIVATE); }
 
-shutil.rmtree(OUT, ignore_errors=True)
-found = []
-with zipfile.ZipFile(AAR) as z:
-    for n in z.namelist():
-        p = n.split("/")
-        if len(p) == 3 and p[0] == "jni" and p[1] in ABIS and p[2].endswith(".so"):
-            d = os.path.join(OUT, p[1])
-            os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, p[2]), "wb") as f:
-                f.write(z.read(n))
-            found.append(f"{p[1]}/{p[2]}")
-if not found:
-    print("::warning::no jni/<abi>/*.so inside the .aar -> building WITHOUT Discord presence.")
-    sys.exit(0)
-print("Discord SDK libs ready for the APK:", ", ".join(sorted(found)))
+    /** Called from MainActivity.onCreate - the Activity is needed to open the Discord login page. */
+    public static synchronized void attach(Activity a) {
+        act = a;
+        init(a.getApplicationContext());
+        try {
+            Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
+            c.getMethod("setEngineActivity", Activity.class).invoke(null, a);
+        } catch (Throwable t) { Log.w(TAG, "setEngineActivity: " + t); }
+    }
+
+    public static synchronized void detach(Activity a) { if (act == a) act = null; }
+
+    private static void init(Context ctx) {
+        if (inited) return;
+        inited = true;
+        app = ctx;
+        try {
+            Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");   // static init loads libdiscord_partner_sdk.so
+            try { c.getMethod("initialize", Context.class).invoke(null, ctx); } catch (NoSuchMethodException nm) { /* older SDK */ }
+            System.loadLibrary("lmpresence");
+            nInit(APP_ID);
+            ok = true;
+            access = sp().getString("access", "");
+            refresh = sp().getString("refresh", "");
+            if (!access.isEmpty()) nConnect(access);
+            if (!ticking) { ticking = true; H.post(TICK); }
+            Log.i(TAG, "Discord presence ready (token saved: " + !access.isEmpty() + ")");
+        } catch (Throwable t) {
+            ok = false;
+            Log.w(TAG, "Discord presence is not available in this build: " + t);
+        }
+    }
+
+    private static final Runnable TICK = new Runnable() {
+        @Override public void run() {
+            try { if (ok) nTick(); } catch (Throwable ignore) {}
+            H.postDelayed(this, 120);
+        }
+    };
+
+    /** Called by PlaybackService every time the notification / media session is published. */
+    public static void update(Context ctx, String title, String artist, String image, boolean playing, long durMs, long posMs) {
+        try {
+            init(ctx.getApplicationContext());
+            if (!ok) return;
+            pTitle = title == null ? "" : title; pArtist = artist == null ? "" : artist; pImage = image == null ? "" : image;
+            pPlaying = playing; pDur = durMs; pPos = posMs; pStamp = System.currentTimeMillis();
+            if (access.isEmpty()) { maybeAuthorize(); return; }
+            push();
+        } catch (Throwable t) { Log.w(TAG, "update: " + t); }
+    }
+
+    private static void maybeAuthorize() {
+        long now = System.currentTimeMillis();
+        if (authRunning || act == null || now - lastAuthTry < 120_000) return;   // not more than once per 2 minutes
+        authRunning = true; lastAuthTry = now;
+        H.post(new Runnable() { @Override public void run() { try { nAuthorize(); } catch (Throwable t) { authRunning = false; } } });
+    }
+
+    private static void push() {
+        if (!ready) return;
+        if (pTitle.isEmpty() || !pPlaying) {
+            if (!"clear".equals(sentKey)) { sentKey = "clear"; nClear(); }
+            return;
+        }
+        long start = pStamp - Math.max(0, pPos);
+        long end = pDur > 0 ? start + pDur : 0;
+        String key = pTitle + "\u0001" + pArtist + "\u0001" + (start / 3000);   // a seek / new song changes the key
+        if (key.equals(sentKey)) return;
+        sentKey = key;
+        nSetActivity(pTitle, pArtist, pImage.startsWith("http") ? pImage : "", start, end);
+    }
+
+    // ---- called from native ----
+    public static void onStatus(String a, String b, long status) {
+        ready = status == 3;
+        Log.i(TAG, "client status " + status);
+        if (ready) { sentKey = ""; push(); }
+    }
+    public static void onToken(String acc, String ref, long expiresIn) {
+        authRunning = false;
+        access = acc; refresh = ref;
+        sp().edit().putString("access", acc).putString("refresh", ref).apply();
+        nConnect(acc);
+    }
+    public static void onAuthFail(String why, String b, long isRefresh) {
+        authRunning = false;
+        Log.w(TAG, "auth failed: " + why);
+        if (isRefresh == 1) { access = ""; sp().edit().remove("access").apply(); }
+    }
+    public static void onExpired(String a, String b, long n) {
+        if (!refresh.isEmpty()) nRefresh(refresh);
+        else { access = ""; sp().edit().remove("access").apply(); }
+    }
+}
