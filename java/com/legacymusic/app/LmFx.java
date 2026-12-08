@@ -16,6 +16,7 @@ import java.nio.ByteBuffer;
 public final class LmFx extends BaseAudioProcessor {
     public static volatile boolean sOn = false;
     public static volatile int sPct = 85;
+    public static volatile boolean sLite = false;   // free users: a little less clear (extra cut in the upper mids / highs)
 
     private static final int NF = 9;
     private static final double LIM = 0.95;
@@ -25,6 +26,7 @@ public final class LmFx extends BaseAudioProcessor {
     private int n = 110;
     private int rs = 448;
     private boolean curOn = false;
+    private boolean curLite = false;
     private int curPct = -1;
     private double vol = 1.15;
     private final double[][] co = new double[NF][5];
@@ -132,7 +134,7 @@ public final class LmFx extends BaseAudioProcessor {
         o[0] = b0 / a0; o[1] = b1 / a0; o[2] = b2 / a0; o[3] = a1 / a0; o[4] = a2 / a0;
     }
 
-    private void rebuild(boolean on, int pct) {
+    private void rebuild(boolean on, int pct, boolean lite) {
         double sc = Math.max(0.0, Math.min(1.3, pct / 85.0));
         if (on) {
             setF(0, 0, 24, 0.7071, 0);
@@ -148,10 +150,11 @@ public final class LmFx extends BaseAudioProcessor {
             vol = 1.15;
         }
         setF(4, 1, 1200, 1.0, -1.5);
-        setF(5, 1, 2500, 1.0, -4.0);
-        setF(6, 1, 4000, 0.9, -6.0);
-        setF(7, 1, 6000, 0.9, -5.5);
-        setF(8, 3, 9000, 0.5, -3.5);
+        setF(5, 1, 2500, 1.0, lite ? -6.0 : -4.0);
+        setF(6, 1, 4000, 0.9, lite ? -8.5 : -6.0);
+        setF(7, 1, 6000, 0.9, lite ? -8.5 : -5.5);
+        setF(8, 3, 9000, 0.5, lite ? -6.5 : -3.5);
+        curLite = lite;
         curOn = on;
         curPct = pct;
     }
@@ -246,8 +249,9 @@ public final class LmFx extends BaseAudioProcessor {
         }
         boolean on = sOn;
         int pct = sPct;
-        if (curPct < 0 || on != curOn || pct != curPct) {
-            rebuild(on, pct);
+        boolean lite = sLite;
+        if (curPct < 0 || on != curOn || pct != curPct || lite != curLite) {
+            rebuild(on, pct, lite);
         }
         ByteBuffer out = replaceOutputBuffer(frames * 2 * ch);
         for (int k = 0; k < frames; k++) {
@@ -266,7 +270,7 @@ public final class LmFx extends BaseAudioProcessor {
     @Override
     protected void onQueueEndOfStream() {
         if (curPct < 0) {
-            rebuild(sOn, sPct);
+            rebuild(sOn, sPct, sLite);
         }
         ByteBuffer out = replaceOutputBuffer(n * 2 * ch);
         for (int k = 0; k < n; k++) {
