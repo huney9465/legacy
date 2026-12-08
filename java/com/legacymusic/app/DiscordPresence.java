@@ -21,7 +21,10 @@ public final class DiscordPresence {
     private static Context app;
     private static Activity act;
     private static String access = "", refresh = "";
-    private static String pTitle = "", pArtist = "", pImage = "";
+    private static String pTitle = "", pArtist = "", pImage = "", pKey = "";
+    private static final String SITE = "https://musicbot.legacycloud.fun";
+    /** Website page of the song: it opens the app when it is installed, otherwise it goes to SITE + "/install" (the page remembers the song for after the login). */
+    private static final String LISTEN = SITE + "/listen";
     private static boolean pPlaying = false;
     private static long pDur = 0, pPos = 0, pStamp = 0;
     private static String sentKey = "";
@@ -31,7 +34,7 @@ public final class DiscordPresence {
     private static native void nAuthorize();
     private static native void nRefresh(String refresh);
     private static native void nConnect(String token);
-    private static native void nSetActivity(String title, String artist, String image, long startMs, long endMs);
+    private static native void nSetActivity(String title, String artist, String image, long startMs, long endMs, String songUrl, String mainUrl);
     private static native void nClear();
 
     private DiscordPresence() {}
@@ -90,6 +93,11 @@ public final class DiscordPresence {
     };
 
     /** Called by PlaybackService every time the notification / media session is published. */
+    public static void update(Context ctx, String title, String artist, String image, boolean playing, long durMs, long posMs, String key) {
+        pKey = key == null ? "" : key;
+        update(ctx, title, artist, image, playing, durMs, posMs);
+    }
+
     public static void update(Context ctx, String title, String artist, String image, boolean playing, long durMs, long posMs) {
         try {
             if (!inited) { app = ctx.getApplicationContext(); if (act == null) { storeState(title, artist, image, playing, durMs, posMs); return; } init(app); }
@@ -114,6 +122,19 @@ public final class DiscordPresence {
         H.post(new Runnable() { @Override public void run() { try { nAuthorize(); } catch (Throwable t) { authRunning = false; toast("login failed to start: " + t); } } });
     }
 
+    private static String cut(String s, int n) { return s == null ? "" : (s.length() > n ? s.substring(0, n) : s); }
+
+    /** the 11-character YouTube id of the playing song, taken from the key "uri|id|thumbnail" that the web app sends (empty if unknown) */
+    private static String videoId() {
+        try {
+            String[] p = pKey.split("\\|", -1);
+            if (p.length > 1 && p[1].matches("^[A-Za-z0-9_-]{11}$")) return p[1];
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:youtube\\.com/(?:watch\\?[^#]*v=|shorts/)|youtu\\.be/)([A-Za-z0-9_-]{11})").matcher(p.length > 0 ? p[0] : "");
+            if (m.find()) return m.group(1);
+        } catch (Throwable ignore) {}
+        return "";
+    }
+
     private static void push() {
         if (!ready) return;
         if (pTitle.isEmpty() || !pPlaying) {
@@ -122,10 +143,18 @@ public final class DiscordPresence {
         }
         long start = pStamp - Math.max(0, pPos);
         long end = pDur > 0 ? start + pDur : 0;
-        String key = pTitle + "\u0001" + pArtist + "\u0001" + (start / 3000);   // a seek / new song changes the key
+        String id = videoId();
+        String key = pTitle + "\u0001" + pArtist + "\u0001" + id + "\u0001" + (start / 3000);   // a seek / new song changes the key
         if (key.equals(sentKey)) return;
         sentKey = key;
-        nSetActivity(pTitle, pArtist, pImage.startsWith("http") ? pImage : "", start, end);
+        String img = !id.isEmpty() ? "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" : (pImage.startsWith("http") ? pImage : SITE + "/static/pwa/icon-512.png");
+        String link = "";
+        if (!id.isEmpty()) {
+            try {
+                link = LISTEN + "?id=" + id + "&t=" + java.net.URLEncoder.encode(cut(pTitle, 80), "UTF-8") + "&a=" + java.net.URLEncoder.encode(cut(pArtist, 60), "UTF-8");
+            } catch (Throwable t) { link = LISTEN + "?id=" + id; }
+        }
+        nSetActivity(pTitle, pArtist, img, start, end, link, SITE + "/");
     }
 
     // ---- called from native ----
