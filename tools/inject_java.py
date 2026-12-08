@@ -228,6 +228,12 @@ if "MediaButtonRx" not in t:
           '\n            </intent-filter>\n        </receiver>')
     m = re.search(r'<service\b[^>]*android:name="com\.legacymusic\.app\.PlaybackService"[^>]*?/>', t)
     t = t[:m.end()] + rx + t[m.end():]
+if "<queries>" not in t and "com.discord.socialsdk.rpc.IDiscordRpcService" not in t:   # SDK manifest part: lets the SDK see the Discord app / Custom Tabs (Android 11+)
+    m = re.search(r'<application\b', t)
+    assert m, "<application> not found in manifest"
+    t = t[:m.start()] + ('<queries>\n        <intent><action android:name="android.support.customtabs.action.CustomTabsService"/></intent>\n'
+                         '        <intent><action android:name="com.discord.socialsdk.rpc.IDiscordRpcService"/></intent>\n'
+                         '        <package android:name="com.discord"/>\n    </queries>\n    ') + t[m.start():]
 PRES_LIBS = sorted(glob.glob(os.path.join(ROOT, "build", "presence", "*", "*.so")))
 if PRES_LIBS and "socialsdk.AuthenticationActivity" not in t:   # Discord login page returns to  discord-<appid>:/authorize/callback
     j = t.rfind("</application>")
