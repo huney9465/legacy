@@ -159,6 +159,8 @@ guava = fetch_any("guava.jar", LIB_JARS["guava.jar"])
 failure = fetch_any("failureaccess.jar", LIB_JARS["failureaccess.jar"], 1000)   # this jar is tiny (~5 KB)
 r8 = fetch_any("r8.jar", LIB_JARS["r8.jar"], 1_000_000)
 LIBS = media3_jars + [guava, failure]
+SDK_JARS = sorted(glob.glob(os.path.join(ROOT, "build", "presence", "jars", "*.jar")))   # Discord Social SDK java part (optional)
+LIBS += SDK_JARS
 cls = os.path.join(WORK, "classes")
 os.makedirs(cls)
 cp = os.pathsep.join([os.path.join(WORK, "app52.jar")] + LIBS)
@@ -226,7 +228,18 @@ if "MediaButtonRx" not in t:
           '\n            </intent-filter>\n        </receiver>')
     m = re.search(r'<service\b[^>]*android:name="com\.legacymusic\.app\.PlaybackService"[^>]*?/>', t)
     t = t[:m.end()] + rx + t[m.end():]
-PRES_LIBS = sorted(glob.glob(os.path.join(ROOT, "build", "presence", "*", "*.so")))   # v25.16: Discord presence libs (optional)
+PRES_LIBS = sorted(glob.glob(os.path.join(ROOT, "build", "presence", "*", "*.so")))
+if PRES_LIBS and "socialsdk.AuthenticationActivity" not in t:   # Discord login page returns to  discord-<appid>:/authorize/callback
+    j = t.rfind("</application>")
+    assert j >= 0, "</application> not found in manifest"
+    t = t[:j] + ('    <activity android:name="com.discord.socialsdk.AuthenticationActivity" android:exported="true" android:launchMode="singleTask"'
+                 ' android:theme="@android:style/Theme.Translucent.NoTitleBar">\n            <intent-filter>\n'
+                 '                <action android:name="android.intent.action.VIEW"/>\n                <category android:name="android.intent.category.DEFAULT"/>\n'
+                 '                <category android:name="android.intent.category.BROWSABLE"/>\n'
+                 '                <data android:scheme="discord-1522619721659318353" android:path="/authorize/callback"/>\n'
+                 '            </intent-filter>\n        </activity>\n    ') + t[j:]
+    if "android.permission.INTERNET" not in t:
+        t = t.replace("<application", '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)   # v25.16: Discord presence libs (optional)
 if PRES_LIBS and 'android:extractNativeLibs="false"' in t:
     t = t.replace('android:extractNativeLibs="false"', 'android:extractNativeLibs="true"')   # libs are unpacked at install -> no zip alignment trouble
 open(mp, "w", encoding="utf-8").write(t)
