@@ -98,7 +98,7 @@ Java_com_legacymusic_app_DiscordPresence_nConnect(JNIEnv* e, jclass, jstring tok
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_legacymusic_app_DiscordPresence_nSetActivity(JNIEnv* e, jclass, jstring title, jstring artist, jstring image,
-                                                       jlong startMs, jlong endMs) {
+                                                       jlong startMs, jlong endMs, jstring songUrl, jstring mainUrl) {
     if (!gClient) return;
     discordpp::Activity a;
     a.SetType(discordpp::ActivityTypes::Listening);
@@ -113,12 +113,15 @@ Java_com_legacymusic_app_DiscordPresence_nSetActivity(JNIEnv* e, jclass, jstring
         a.SetTimestamps(ts);
     }
     std::string img = S(e, image);
-    if (!img.empty()) {
+    {   // big picture + the third line of the card ("Legacy Music owned by Lord Diablo")
         discordpp::ActivityAssets as;
-        as.SetLargeImage(img);
-        as.SetLargeText("Legacy Music");
+        if (!img.empty()) as.SetLargeImage(img);
+        as.SetLargeText("Legacy Music owned by Lord Diablo");
         a.SetAssets(as);
     }
+    std::string su = S(e, songUrl), mu = S(e, mainUrl);
+    if (!su.empty()) { discordpp::ActivityButton b1; b1.SetLabel("Play on Legacy Music"); b1.SetUrl(su); a.AddButton(b1); }
+    if (!mu.empty()) { discordpp::ActivityButton b2; b2.SetLabel("Listen Along"); b2.SetUrl(mu); a.AddButton(b2); }
     gClient->UpdateRichPresence(std::move(a), [](discordpp::ClientResult r) {
         LOG("UpdateRichPresence: %s %s", r.Successful() ? "ok" : "FAILED", r.Successful() ? "" : r.Error().c_str());
     });
