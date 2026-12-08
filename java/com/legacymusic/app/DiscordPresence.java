@@ -28,6 +28,13 @@ public final class DiscordPresence {
     private static boolean pPlaying = false;
     private static long pDur = 0, pPos = 0, pStamp = 0;
     private static String sentKey = "";
+    /** last real cover seen for the current song (kept so a pause/play can never turn it into the app logo) */
+    private static String goodSong = "", goodImg = "";
+    private static long lastSendAt = 0, lastStart = 0, songSeenAt = 0;
+    private static String seenSong = "";
+    private static boolean pendingPush = false;
+    private static final long MIN_GAP_MS = 1200;   // Discord drops / delays updates that come too fast
+    private static final Runnable PUSH_LATER = new Runnable() { @Override public void run() { pendingPush = false; push(); } };
 
     private static native void nInit(long appId);
     private static native void nTick();
@@ -138,16 +145,42 @@ public final class DiscordPresence {
     private static void push() {
         if (!ready) return;
         if (pTitle.isEmpty() || !pPlaying) {
+            H.removeCallbacks(PUSH_LATER); pendingPush = false;
             if (!"clear".equals(sentKey)) { sentKey = "clear"; nClear(); }
             return;
         }
         long start = pStamp - Math.max(0, pPos);
         long end = pDur > 0 ? start + pDur : 0;
         String id = videoId();
-        String key = pTitle + "\u0001" + pArtist + "\u0001" + id + "\u0001" + (start / 3000);   // a seek / new song changes the key
-        if (key.equals(sentKey)) return;
-        sentKey = key;
-        String img = !id.isEmpty() ? "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" : (pImage.startsWith("http") ? pImage : SITE + "/static/pwa/icon-512.png");
+        String song = pTitle + "\u0001" + pArtist + "\u0001" + id;
+        long now = System.currentTimeMillis();
+        if (!song.equals(seenSong)) { seenSong = song; songSeenAt = now; }
+
+        // cover: YouTube thumbnail > cover sent by the app > the last good cover of THIS song > (only at the very end) the app logo
+        String img = "";
+        if (!id.isEmpty()) img = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
+        else if (pImage.startsWith("http")) img = pImage;
+        if (!img.isEmpty()) { goodSong = song; goodImg = img; }
+        else if (song.equals(goodSong) && !goodImg.isEmpty()) img = goodImg;   // pause/play: keep the real picture
+        else img = SITE + "/static/pwa/icon-512.png";
+
+        boolean fallback = img.endsWith("/static/pwa/icon-512.png");
+        boolean seeked = Math.abs(start - lastStart) > 2500;   // small jitter of the position is NOT a seek
+        String key = song + "\u0001" + img;
+        if (key.equals(sentKey) && !seeked) return;
+
+        // rate limit: send at most once per MIN_GAP_MS, the newest state is sent when the gap is over
+        long wait = MIN_GAP_MS - (now - lastSendAt);
+        if (wait > 0) {
+            if (!pendingPush) { pendingPush = true; H.postDelayed(PUSH_LATER, wait); }
+            return;
+        }
+        // a new song whose cover has not arrived yet: give it a moment instead of flashing the logo
+        if (fallback && !song.equals(goodSong) && !sentKey.startsWith(song) && now - songSeenAt < 1500) {
+            if (!pendingPush) { pendingPush = true; H.postDelayed(PUSH_LATER, 700); }
+            return;
+        }
+        sentKey = key; lastSendAt = now; lastStart = start;
         String link = "";
         if (!id.isEmpty()) {
             try {
@@ -163,7 +196,7 @@ public final class DiscordPresence {
         Log.i(TAG, "client status " + status + " error " + a);
         if (ready) toast("connected - status will show");
         else if (a != null && !a.isEmpty() && !"0".equals(a)) toast("connection error " + a + " (status " + status + ")");
-        if (ready) { sentKey = ""; push(); }
+        if (ready) { sentKey = ""; lastSendAt = 0; push(); }
     }
     public static void onToken(String acc, String ref, long expiresIn) {
         authRunning = false;
