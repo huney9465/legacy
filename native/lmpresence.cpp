@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <memory>
 #include <string>
+#define DISCORDPP_IMPLEMENTATION
 #include "discordpp.h"
 
 #define TAG "LMPresence"
