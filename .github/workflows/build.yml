@@ -29,6 +29,10 @@ jobs:
           DISCORD_SDK_URL: ${{ secrets.DISCORD_SDK_URL }}
         run: python3 tools/build_presence.py
 
+      - name: Discord presence native bridge (NDK, optional)
+        continue-on-error: true
+        run: python3 tools/build_native.py
+
       - name: Compile the fixed Java classes (./java) and inject them into the APK
         run: python3 tools/inject_java.py build/unsigned.apk
 
