@@ -1,0 +1,132 @@
+package com.legacymusic.app;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+/** Discord Rich Presence ("Listening to <song> - <artist>" on the user's Discord profile) through the Discord Social SDK.
+ *  Everything is wrapped in try/catch: if the SDK libs are not in the APK the music app works exactly as before. */
+public final class DiscordPresence {
+    private static final String TAG = "LMPresence";
+    public static final long APP_ID = 1522619721659318353L;
+    private static final Handler H = new Handler(Looper.getMainLooper());
+    private static boolean ok = false, inited = false, ready = false, authRunning = false, ticking = false;
+    private static long lastAuthTry = 0;
+    private static Context app;
+    private static Activity act;
+    private static String access = "", refresh = "";
+    private static String pTitle = "", pArtist = "", pImage = "";
+    private static boolean pPlaying = false;
+    private static long pDur = 0, pPos = 0, pStamp = 0;
+    private static String sentKey = "";
+
+    private static native void nInit(long appId);
+    private static native void nTick();
+    private static native void nAuthorize();
+    private static native void nRefresh(String refresh);
+    private static native void nConnect(String token);
+    private static native void nSetActivity(String title, String artist, String image, long startMs, long endMs);
+    private static native void nClear();
+
+    private DiscordPresence() {}
+
+    private static SharedPreferences sp() { return app.getSharedPreferences("lm_discord", Context.MODE_PRIVATE); }
+
+    /** Called from MainActivity.onCreate - the Activity is needed to open the Discord login page. */
+    public static synchronized void attach(Activity a) {
+        act = a;
+        init(a.getApplicationContext());
+        try {
+            Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
+            c.getMethod("setEngineActivity", Activity.class).invoke(null, a);
+        } catch (Throwable t) { Log.w(TAG, "setEngineActivity: " + t); }
+    }
+
+    public static synchronized void detach(Activity a) { if (act == a) act = null; }
+
+    private static void init(Context ctx) {
+        if (inited) return;
+        inited = true;
+        app = ctx;
+        try {
+            Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");   // static init loads libdiscord_partner_sdk.so
+            try { c.getMethod("initialize", Context.class).invoke(null, ctx); } catch (NoSuchMethodException nm) { /* older SDK */ }
+            System.loadLibrary("lmpresence");
+            nInit(APP_ID);
+            ok = true;
+            access = sp().getString("access", "");
+            refresh = sp().getString("refresh", "");
+            if (!access.isEmpty()) nConnect(access);
+            if (!ticking) { ticking = true; H.post(TICK); }
+            Log.i(TAG, "Discord presence ready (token saved: " + !access.isEmpty() + ")");
+        } catch (Throwable t) {
+            ok = false;
+            Log.w(TAG, "Discord presence is not available in this build: " + t);
+        }
+    }
+
+    private static final Runnable TICK = new Runnable() {
+        @Override public void run() {
+            try { if (ok) nTick(); } catch (Throwable ignore) {}
+            H.postDelayed(this, 120);
+        }
+    };
+
+    /** Called by PlaybackService every time the notification / media session is published. */
+    public static void update(Context ctx, String title, String artist, String image, boolean playing, long durMs, long posMs) {
+        try {
+            init(ctx.getApplicationContext());
+            if (!ok) return;
+            pTitle = title == null ? "" : title; pArtist = artist == null ? "" : artist; pImage = image == null ? "" : image;
+            pPlaying = playing; pDur = durMs; pPos = posMs; pStamp = System.currentTimeMillis();
+            if (access.isEmpty()) { maybeAuthorize(); return; }
+            push();
+        } catch (Throwable t) { Log.w(TAG, "update: " + t); }
+    }
+
+    private static void maybeAuthorize() {
+        long now = System.currentTimeMillis();
+        if (authRunning || act == null || now - lastAuthTry < 120_000) return;   // not more than once per 2 minutes
+        authRunning = true; lastAuthTry = now;
+        H.post(new Runnable() { @Override public void run() { try { nAuthorize(); } catch (Throwable t) { authRunning = false; } } });
+    }
+
+    private static void push() {
+        if (!ready) return;
+        if (pTitle.isEmpty() || !pPlaying) {
+            if (!"clear".equals(sentKey)) { sentKey = "clear"; nClear(); }
+            return;
+        }
+        long start = pStamp - Math.max(0, pPos);
+        long end = pDur > 0 ? start + pDur : 0;
+        String key = pTitle + "\u0001" + pArtist + "\u0001" + (start / 3000);   // a seek / new song changes the key
+        if (key.equals(sentKey)) return;
+        sentKey = key;
+        nSetActivity(pTitle, pArtist, pImage.startsWith("http") ? pImage : "", start, end);
+    }
+
+    // ---- called from native ----
+    public static void onStatus(String a, String b, long status) {
+        ready = status == 3;
+        Log.i(TAG, "client status " + status);
+        if (ready) { sentKey = ""; push(); }
+    }
+    public static void onToken(String acc, String ref, long expiresIn) {
+        authRunning = false;
+        access = acc; refresh = ref;
+        sp().edit().putString("access", acc).putString("refresh", ref).apply();
+        nConnect(acc);
+    }
+    public static void onAuthFail(String why, String b, long isRefresh) {
+        authRunning = false;
+        Log.w(TAG, "auth failed: " + why);
+        if (isRefresh == 1) { access = ""; sp().edit().remove("access").apply(); }
+    }
+    public static void onExpired(String a, String b, long n) {
+        if (!refresh.isEmpty()) nRefresh(refresh);
+        else { access = ""; sp().edit().remove("access").apply(); }
+    }
+}
