@@ -124,6 +124,7 @@ Java_com_legacymusic_app_DiscordPresence_nSetActivity(JNIEnv* e, jclass, jstring
     if (!mu.empty()) { discordpp::ActivityButton b2; b2.SetLabel("Listen Along"); b2.SetUrl(mu); a.AddButton(b2); }
     gClient->UpdateRichPresence(std::move(a), [](discordpp::ClientResult r) {
         LOG("UpdateRichPresence: %s %s", r.Successful() ? "ok" : "FAILED", r.Successful() ? "" : r.Error().c_str());
+        cb_str("onPresence", r.Successful() ? "" : r.Error(), "", r.Successful() ? 1 : 0);
     });
 }
 
