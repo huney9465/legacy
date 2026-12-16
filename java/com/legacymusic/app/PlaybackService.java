@@ -91,6 +91,8 @@ public final class PlaybackService extends Service {
     private String artUrl = "";
     private Bitmap artBmp = null;
     private String artKey = "";
+    private String officialFor = null;   // akey whose official album cover is showing
+    private String askedCover = "";
     private String artData = "";
     private String notifKey = "";
     private String metaKey = "";
@@ -912,7 +914,9 @@ public final class PlaybackService extends Service {
                     this.artData = "";
                 }
                 String optString2 = jSONObject.optString("art", "");
-                if (optString2.length() <= 64 || !optString2.startsWith("data:image")) {
+                if (this.artKey.equals(this.officialFor) && this.artBmp != null) {
+                    // the official cover is already showing: keep it
+                } else if (optString2.length() <= 64 || !optString2.startsWith("data:image")) {
                     if (this.artBmp == null) {
                         String optString3 = jSONObject.optString("thumb", "");
                         if (optString3.length() == 0) {
@@ -1249,6 +1253,33 @@ public final class PlaybackService extends Service {
         });
     }
 
+    /** the official square album cover for the notification and the lock screen (same lookup as Discord) */
+    private void lookOfficialCover() {
+        final String t = this.title, a = this.artist, key = this.artKey;
+        final long len = this.durMs;
+        String ask = key + "\u0001" + t + "\u0001" + a + "\u0001" + (len > 0);
+        if (t == null || t.length() == 0 || ask.equals(this.askedCover)) return;
+        this.askedCover = ask;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final String url = DiscordPresence.cover(t, a, len);
+                final Bitmap b = url.length() == 0 ? null : square(fetch(url), 512);
+                if (b == null) return;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (!t.equals(title) || !key.equals(artKey)) return;   // the song changed meanwhile
+                        officialFor = key;
+                        artBmp = b;
+                        artUrl = url;
+                        metaKey = "";
+                        publishSession();
+                        publishNotification();
+                    }
+                });
+            }
+        }).start();
+    }
+
     private PendingIntent mediaButtonIntent() {
         Intent intent = new Intent("android.intent.action.MEDIA_BUTTON").setPackage(getPackageName());
         intent.setClass(this, MediaButtonRx.class);
@@ -1345,6 +1376,7 @@ public final class PlaybackService extends Service {
             return;
         }
         try {
+            lookOfficialCover();
             String str = this.title + "\u0001" + this.artist + "\u0001" + this.durMs + "\u0001" + (this.artBmp != null ? this.artUrl : "");
             if (!str.equals(this.metaKey)) {
                 this.metaKey = str;
@@ -1455,7 +1487,6 @@ public final class PlaybackService extends Service {
 
     /* JADX INFO: Access modifiers changed from: private */
     public static Bitmap square(Bitmap bitmap, int i) {
-        Bitmap createScaledBitmap;
         if (bitmap == null) {
             return null;
         }
@@ -1465,21 +1496,14 @@ public final class PlaybackService extends Service {
             if (width <= 0 || height <= 0) {
                 return bitmap;
             }
-            int min = Math.min(width, height);
-            Bitmap createBitmap = (min == width && min == height) ? bitmap : Bitmap.createBitmap(bitmap, (width - min) / 2, (height - min) / 2, min, min);
-            if (createBitmap == null) {
-                return bitmap;
-            }
-            if (min != i && (createScaledBitmap = Bitmap.createScaledBitmap(createBitmap, i, i, true)) != null) {
-                if (createScaledBitmap != createBitmap && createBitmap != bitmap) {
-                    createBitmap.recycle();
-                }
-                if (createScaledBitmap != bitmap && bitmap != createBitmap) {
-                    bitmap.recycle();
-                }
-                return createScaledBitmap;
-            }
-            return createBitmap;
+            // the WHOLE picture inside a square (dark bars for wide pictures): nothing is ever cut
+            Bitmap out = Bitmap.createBitmap(i, i, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(out);
+            c.drawColor(0xFF0B0B10);
+            float k = Math.min((float) i / width, (float) i / height);
+            float w = width * k, h = height * k;
+            c.drawBitmap(bitmap, null, new android.graphics.RectF((i - w) / 2, (i - h) / 2, (i + w) / 2, (i + h) / 2), new android.graphics.Paint(2));
+            return out;
         } catch (Throwable th) {
             Log.w(TAG, "cover crop failed", th);
             return bitmap;
