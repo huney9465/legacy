@@ -178,6 +178,94 @@ public final class DiscordPresence {
         } catch (Throwable t) { return u; }
     }
 
+    // ---- real square album art (Apple / Deezer catalogue), looked up in the background ----
+    private static final java.util.Map<String, String> ART = new java.util.concurrent.ConcurrentHashMap<String, String>();   // song -> cover url ("" = none found)
+    private static final java.util.Set<String> ART_BUSY = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+
+    /** "COACH (Official Video) | New Punjabi Song" -> "coach" */
+    private static String clean(String s) {
+        return String.valueOf(s).toLowerCase(java.util.Locale.ROOT)
+                .replaceAll("\\(.*?\\)|\\[.*?\\]", " ").replaceAll("[|•].*$", " ")
+                .replaceAll("\\b(ft|feat|featuring)\\b.*$", " ")
+                .replaceAll("\\b(official|music|video|audio|lyrical|lyrics|full|song|hd|4k|topic|vevo)\\b", " ")
+                .replaceAll("[^\\p{L}\\p{M}\\p{N}]+", " ").trim();
+    }
+
+    private static String words(String s) { return String.valueOf(s).toLowerCase(java.util.Locale.ROOT).replaceAll("[^\\p{L}\\p{M}\\p{N}]+", " ").trim(); }
+
+    /** uploaded by somebody else (no artist name anywhere): one part of the video title is exactly the song name AND the length is the same (3 s) */
+    static boolean sameLength(String title, String track, long ms, long durMs) {
+        String name = clean(track);
+        if (name.isEmpty() || durMs <= 0 || ms <= 0 || Math.abs(ms - durMs) > 3000) return false;
+        for (String part : String.valueOf(title).split("\\||•| - | – |: ")) if (clean(part).equals(name)) return true;
+        return false;
+    }
+
+    /** is this catalogue entry the playing song? the title must match and at least one artist name must appear in what YouTube says */
+    static boolean sameSong(String title, String artist, String track, String by) {
+        String t = " " + clean(title) + " ", a = " " + clean(artist) + " ", name = clean(track), all = " " + words(title) + " ";
+        if (name.isEmpty() || !t.contains(" " + name + " ")) return false;
+        for (String one : by.split(",|&| x | X ")) {
+            String n = clean(one);
+            if (!n.isEmpty() && (a.contains(" " + n + " ") || all.contains(" " + n + " "))) return true;
+        }
+        return false;
+    }
+
+    private static String get(String url) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        c.setConnectTimeout(4000); c.setReadTimeout(4000);
+        try (java.io.InputStream in = c.getInputStream()) {
+            java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[8192]; int n;
+            while ((n = in.read(b)) > 0) o.write(b, 0, n);
+            return o.toString("UTF-8");
+        } finally { c.disconnect(); }
+    }
+
+    private static String findArt(String title, String artist, long durMs) throws Exception {
+        String t = clean(title), a = clean(artist);
+        String both = a.isEmpty() || t.contains(a) ? t : t + " " + a;
+        String byLength = "";
+        for (String q : both.equals(t) ? new String[]{t} : new String[]{both, t}) {   // second try: the song name alone (re-uploads)
+            String term = java.net.URLEncoder.encode(q, "UTF-8");
+            org.json.JSONArray r = new org.json.JSONObject(get("https://itunes.apple.com/search?media=music&entity=song&limit=15&country=IN&term=" + term)).getJSONArray("results");
+            for (int i = 0; i < r.length(); i++) {
+                org.json.JSONObject x = r.getJSONObject(i);
+                String cover = x.optString("artworkUrl100").replace("100x100bb", "600x600bb");
+                if (sameSong(title, artist, x.optString("trackName"), x.optString("artistName"))) return cover;
+                if (byLength.isEmpty() && sameLength(title, x.optString("trackName"), x.optLong("trackTimeMillis"), durMs)) byLength = cover;
+            }
+            r = new org.json.JSONObject(get("https://api.deezer.com/search?limit=15&q=" + term)).getJSONArray("data");
+            for (int i = 0; i < r.length(); i++) {
+                org.json.JSONObject x = r.getJSONObject(i);
+                String cover = x.getJSONObject("album").optString("cover_big");
+                if (sameSong(title, artist, x.optString("title"), x.getJSONObject("artist").optString("name"))) return cover;
+                if (byLength.isEmpty() && sameLength(title, x.optString("title"), x.optLong("duration") * 1000, durMs)) byLength = cover;
+            }
+        }
+        return byLength;
+    }
+
+    /** official square cover of a song ("" = none). Blocking: call it from a background thread. Used by Discord, the notification and the lock screen. */
+    static String cover(String title, String artist, long durMs) {
+        String song = title + "\u0001" + artist;
+        String c = ART.get(song);
+        if (c != null) return c;
+        try { c = findArt(title, artist, durMs); if (ART.size() > 200) ART.clear(); ART.put(song, c); return c; }
+        catch (Throwable t) { Log.w(TAG, "cover lookup: " + t); return ""; }   // network problem: tried again next time
+    }
+
+    private static void lookUpArt(final String song, final String title, final String artist) {
+        if (ART.containsKey(song) || !ART_BUSY.add(song)) return;
+        final long len = pDur;
+        new Thread(new Runnable() { @Override public void run() {
+            cover(title, artist, len);
+            ART_BUSY.remove(song);
+            if (ART.containsKey(song)) H.post(new Runnable() { @Override public void run() { try { push(); } catch (Throwable ignore) {} } });
+        } }).start();
+    }
+
     /** the real cover of the playing song: key part 3 (the song's own thumbnail), then the url the app sent */
     private static String keyThumb() {
         try { String[] p = pKey.split("\\|", -1); if (p.length > 2) return absUrl(p[2]); } catch (Throwable ignore) {}
@@ -206,8 +294,16 @@ public final class DiscordPresence {
         String kt = keyThumb();
         boolean sq = kt.contains("googleusercontent.com") || kt.contains("ggpht.com") || kt.contains("mzstatic.com");   // already a square cover
         boolean topic = pArtist != null && pArtist.toLowerCase().endsWith("- topic");
-        if (sq) img = kt;
-        else if (!id.isEmpty()) img = topic ? fitSquare("https://i.ytimg.com/vi/" + id + "/hqdefault.jpg", true) : fitSquare("https://i.ytimg.com/vi/" + id + "/mqdefault.jpg", false);
+        final String ak = pTitle + "\u0001" + pArtist;
+        lookUpArt(ak, pTitle, pArtist);
+        String art = ART.get(ak);
+        if (art == null && ART_BUSY.contains(ak) && now - songSeenAt < 3000) {   // give the real cover a moment
+            if (!pendingPush) { pendingPush = true; H.postDelayed(PUSH_LATER, 700); }
+            return;
+        }
+        if (art != null && !art.isEmpty()) img = art;                  // the official square album cover, like Spotify
+        else if (sq) img = kt;
+        else if (!id.isEmpty()) img = fitSquare("https://i.ytimg.com/vi/" + id + (topic ? "/hqdefault.jpg" : "/mqdefault.jpg"), topic);   // no album art: show the WHOLE picture, nothing cut
         if (img.isEmpty() && !kt.isEmpty()) img = fitSquare(kt, false);
         if (img.isEmpty()) { String u = absUrl(pImage); if (!u.isEmpty()) img = fitSquare(u, false); }
         if (!img.isEmpty()) { goodSong = song; goodImg = img; }
