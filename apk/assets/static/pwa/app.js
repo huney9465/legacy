@@ -1297,7 +1297,7 @@ async function moreForce() {
 function apCount(t, my) {   // a song that really played for 30 s counts as one listen
   lyMoodWarm(t);   // v25.18: read its lyrics now, so the autoplay already knows its mood
   setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; try { vibeLearn(t) } catch (e) {} const v = ytId(t); if (!v) return;
-    api('/api/app/played', { method: 'POST', body: { v, title: t.title || '', author: t.author || '', thumbnail: t.thumbnail || '', duration: t.duration || 0 } }).catch(() => {}) } catch (e) {} }, 30000);
+    api('/api/app/played', { method: 'POST', body: { v, title: t.title || '', author: t.author || '', thumbnail: t.thumbnail || '', duration: t.duration || 0, lang: (() => { try { const L_ = langOf(t); return L_ && L_ !== '?' ? L_ : '' } catch (e) { return '' } })() } }).catch(() => {}) } catch (e) {} }, 30000);   // v25.20: lang = language of the song (pa/hi/en/...), so the server can build Top <language> songs
 }
 const apCards = (list, country) => `<h2>Made for you <small>Top songs${country ? ' in ' + esc(country) : ''}</small></h2><div class="cards">${list.map(p => `<button class="card" data-a="open-ap" data-id="${esc(p.id)}"><span class="cv" style="${bgi(p.cover)}"><b><svg viewBox="0 0 24 24">${PLAY}</svg></b></span><span class="t">${esc(p.name)}${p.hidden ? ' (hidden)' : ''}</span><span class="s">${p.count} songs</span></button>`).join('')}</div>`;
 async function openAp(id) {
@@ -1426,6 +1426,28 @@ function tMoodGrp(mv) {
   const c = !!(mv.sad || mv.chill || mv.love), lo = !!(mv.party || mv.hype), d = !!mv.bhakti;
   if (d && !c && !lo) return 'devo'; if (c && !lo && !d) return 'calm'; if (lo && !c && !d) return 'loud'; return '';
 }
+/* v25.19 ENERGY: 0 = sad / soft, 2 = action, 1 = medium, -1 = no evidence. Autoplay follows the energy of the song the person chose. */
+const E_SOFT = /\b(sad|broken|breakup|heartbreak|heart broken|alone|lonely|judaai|judai|dard|bewafa|bewafaa|tanha|cry|crying|tears|aansu|rona|rondi|alvida|yaadein|emotional|lofi|lo-fi|slowed|reverb|unplugged|lullaby)\b|दर्द|जुदाई|बेवफा|ਦਰਦ|ਜੁਦਾਈ|ਬੇਵਫ਼ਾ/;
+const E_LOUD = /\b(action|gym|workout|attitude|gangster|gangsta|mafia|bandook|goli|badmash|badmashi|dushman|rap|drill|trap|hip hop|hiphop|bass boosted|high energy|party|bhangra|dhol|dj|club|power|beast|fight|war)\b|गैंग|ਗੈਂਗ|ਬੰਦੂਕ|भांगड़ा|ਭੰਗੜਾ/;
+function energyOf(x) {
+  const l = (String(x.title || '') + ' ' + String(x.author || '')).toLowerCase();
+  if (E_SOFT.test(l)) return 0; if (E_LOUD.test(l)) return 2;
+  const v = LYM.get(lyKey(x));
+  if (v) { const lo = (v.hype || 0) + (v.party || 0), sad = (v.sad || 0) + (v.chill || 0); if (sad >= .35 && sad > lo) return 0; if (lo >= .4 && lo > (sad + (v.love || 0)) * 1.2) return 2; return 1 }
+  return x._e != null ? x._e : -1;   // _e = the kind of search that found it
+}
+function seedEnergy(t) { const e = energyOf(t); if (e >= 0) return e; const m = tMood(t); return m.sad || m.chill ? 0 : m.hype || m.party ? 2 : 1 }
+function energyOk(x, G, level) {
+  const e = energyOf(x);
+  if (G.energy === 0) return e !== 2;
+  if (e === 0) return false;   // medium / action playing: never a sad song, not even as a last resort
+  if (G.energy === 2 && level < 2) return e === 2 || G.arts.has(tArt(x.author));
+  return true;
+}
+function energyQueries(G) {
+  const ln = TLN[G.lang] || '', ew = G.era === 0 ? 'old' : G.era === 2 ? 'new' : '';
+  return (G.energy === 2 ? ['high energy action songs', 'gym attitude songs'] : G.energy === 0 ? ['sad songs'] : ['upbeat hit songs']).map(k => `${ln} ${ew} ${k}`.replace(/\s+/g, ' ').trim());
+}
 function gateProfile(t, P) {
   const sl = tLang(t), E = [];
   const e0 = tEra(t); if (e0 >= 0) E.push(e0);
@@ -1440,6 +1462,7 @@ function gateProfile(t, P) {
 }
 /* level 0-1 = strict (language + era + mood); level 2 = language + unknown allowed; level 3 = last resort, but NEVER a known other language */
 function gateOk(x, G, level) {
+  if (G.energy != null && !energyOk(x, G, level)) return false;
   if (G.lang) {
     const L = langOf(x);
     if (L !== '?' && L !== G.lang) return false;
@@ -1639,33 +1662,37 @@ async function moreLikeThis(level) {
     if (isPrem() && S.queue.length - S.qi > 1) { try { await lyMoodGet(t, 6000); await lyMoodGet(seedGet(t), 3000) } catch (e) {} }   // v25.18: read the lyrics of the playing song first (only when songs are still queued, so the music never waits)
     const seed = seedGet(t), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
     { const L = langOf(seed), g = tMoodGrp(tMoodL(seed)); if (L !== '?') G.lang = L; if (g) G.grp = g; G.arts = new Set([tArt(seed.author)]) }   // language + mood follow the SEED song
+    const E = G.energy = seedEnergy(seed); if (G.grp !== 'devo') G.grp = E === 0 ? 'calm' : E === 2 ? 'loud' : '';
+    for (const k of (E === 2 ? ['sad', 'chill', 'love'] : E === 0 ? ['party', 'hype'] : ['sad', 'chill'])) delete P.mood[k];   // ranking follows the seed, no more mixing in the opposite mood
     const pass = x => gateOk(x, G, level);
     try {   // v25.16: same language + same era (new/old) + same mood, for EVERYONE; Premium additionally ranks by taste
       const prem = isPrem();
-      const d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: '30', av: CV }));
-      const rel = arr(d.songs).map(nt); rel.forEach((x, i) => { x._r = i });   // _r = place in YouTube's related list (0 = closest)
+      let d = null; try { d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: '30', av: CV })) } catch (e) { d = null }   // FIX: server/YouTube error on /related no longer skips the searches below
+      const rel = arr(d && d.songs).map(nt); rel.forEach((x, i) => { x._r = i });   // _r = place in YouTube's related list (0 = closest)
       artObserve(rel); peerLearn(t, rel);                                       // learn vibe + peers of every artist seen
       fresh = oneEach(rel.filter(keep)).filter(pass);
-      if (prem || fresh.length < 6) {   // v25.17: several searches made from the SAME language + era + mood(s) + similar artists (Premium); others only when too few matched
+      if (prem || E !== 1 || fresh.length < 8) {   // v25.17: several searches made from the SAME language + era + mood(s) + similar artists (Premium); others only when too few matched
         try {
-          const rs = await Promise.all(tasteQueries(G, P, t, prem).map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
+          const eq = energyQueries(G), qs = eq.concat(tasteQueries(G, P, t, prem).filter(q => E === 0 || !/\b(sad|lofi|chill)\b/.test(q)));
+          const rs = await Promise.all(qs.map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
           const have = new Set(fresh.map(x => x.uri || fb(x)));
-          for (const d2 of rs) {
+          for (const [qn, d2] of rs.entries()) {
             if (!d2) continue;
-            const sr = arr(d2.songs).map(nt); sr.forEach((x, i) => { x._r = 15 + i }); artObserve(sr);
+            const sr = arr(d2.songs).map(nt); sr.forEach((x, i) => { x._r = 15 + i; if (qn < eq.length) x._e = E }); artObserve(sr);
             const add = oneEach(sr.filter(keep)).filter(x => !have.has(x.uri || fb(x)) && pass(x));
             add.forEach(x => have.add(x.uri || fb(x))); fresh = fresh.concat(add);
           }
         } catch (e) {}
       }
       if (prem) { try { await lyricsRerank(fresh, t, P) } catch (e) {} try { fresh = tasteRank(fresh, P, t) } catch (e) {} }
-      fresh = prem ? fresh.slice(0, 14) : fresh.slice(0, 14);
+      fresh = fresh.filter(x => energyOk(x, G, level));   // again: lyrics read just now may show a song is sad
+      fresh = fresh.sort((a, b) => (energyOf(b) === E) - (energyOf(a) === E)).slice(0, 14);
     } catch (e) {}
     if (!fresh.length) {   // older server: search for the SONG itself (never for the trending / search page it was opened from)
       for (const qq of (wide ? [`${t.author} best songs`, `${t.author} new songs`, `top songs like ${t.title}`, `${t.title}`] : [`${t.title} ${t.author}`, `${t.author} songs`, `${t.author} hits`])) {
         if (!qq.trim()) continue;
-        const d = await api('/api/music/search?query=' + encodeURIComponent(qq.trim()));
-        fresh = oneEach(arr(d.songs).map(nt).filter(keep)).filter(pass).slice(0, 12);
+        let d = null; try { d = await api('/api/music/search?query=' + encodeURIComponent(qq.trim())) } catch (e) { continue }   // FIX: one failed query tries the next one
+        fresh = oneEach(arr(d && d.songs).map(nt).filter(keep)).filter(pass).slice(0, 12);
         if (fresh.length) break;
       }
     }
