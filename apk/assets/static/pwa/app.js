@@ -1179,6 +1179,7 @@ async function startPhone(byUser, back) {
   mediaMeta(t);
   prepArt(t);            // v23.8-fix2: give the notification the real cover (base64), not a 403 URL
   // push to recently played — only when user explicitly chose this song
+  if (byUser) seedSet(t);
   rpPush('song', { title: t.title, author: t.author, uri: t.uri, thumbnail: art(t) }, !!byUser);
   const h = jget('lm-hist', []); h.unshift({ a: t.author, t: t.title }); store.set('lm-hist', JSON.stringify(h.slice(0, 30)));
   playedAdd(t); apCount(t, my);   // v24.3: never repeat in autoplay + count a real listen (30 s) for the auto playlists
@@ -1352,7 +1353,28 @@ function vibeAdd(a, mv, w) {
 }
 function vibeSave(V) { try { const keys = Object.keys(V); if (keys.length > 400) for (const k of keys.slice(0, keys.length - 400)) delete V[k]; store.set('lm-vibe', JSON.stringify(V)) } catch (e) {} }
 function vibeLearn(t) { try { const a = tArt(t.author); if (a) vibeSave(vibeAdd(a, tMoodTitle(t), 2)) } catch (e) {} }
-function artObserve(list) { try { let V = vibeGet(); for (const x of list) { const a = tArt(x.author); if (a) V = vibeAdd(a, tMoodTitle(x), 1) } vibeSave(V) } catch (e) {} }
+/* language of a song: script / words of the title first, else what we know about the artist (lists + learned) */
+let _alang = null;
+const alGet = () => _alang || (_alang = jget('lm-alang', {}) || {});
+function langOf(x) {
+  const L = tLang(x); if (L !== '?') return L;
+  const a = tArt(x.author), c = tClusterOf(a); if (c) return c.slice(0, 2);
+  const e = alGet()[a]; if (!e) return '?';
+  const ks = Object.keys(e).sort((u, v) => e[v] - e[u]), tot = ks.reduce((n, k) => n + e[k], 0);
+  return e[ks[0]] >= 2 && e[ks[0]] >= tot * .7 ? ks[0] : '?';
+}
+function langLearn(list) {
+  try {
+    const A = alGet();
+    for (const x of list) { const a = tArt(x.author), L = tLang(x); if (!a || L === '?') continue; const e = A[a] || (A[a] = {}); e[L] = (e[L] || 0) + 1 }
+    const keys = Object.keys(A); if (keys.length > 500) for (const k of keys.slice(0, keys.length - 500)) delete A[k];
+    store.set('lm-alang', JSON.stringify(A));
+  } catch (e) {}
+}
+/* the SEED = the last song the person picked themselves; autoplay stays close to it instead of drifting song by song */
+const seedSet = t => { try { if (t) store.set('lm-seed', JSON.stringify({ title: t.title, author: t.author })) } catch (e) {} };
+const seedGet = t => { const x = jget('lm-seed', null); return x && x.title ? x : t };
+function artObserve(list) { langLearn(list); try { let V = vibeGet(); for (const x of list) { const a = tArt(x.author); if (a) V = vibeAdd(a, tMoodTitle(x), 1) } vibeSave(V) } catch (e) {} }
 let _peers = null;
 const peerGet = () => _peers || (_peers = jget('lm-peers', {}) || {});
 function peerLearn(t, rel) {
@@ -1416,11 +1438,14 @@ function gateProfile(t, P) {
   else grp = cw > lw2 * 1.5 ? 'calm' : lw2 > cw * 1.5 ? 'loud' : tMoodGrp(tMoodL(t));   // the words (lyrics) decide, the title is the last guess
   return { lang: sl !== '?' ? sl : P.topLang, era, grp, arts: new Set(Object.keys(P.art)) };
 }
-/* level 0-1 = strict (language + era + mood); level 2 = language only; level 3 = nothing (last resort so music never stops) */
+/* level 0-1 = strict (language + era + mood); level 2 = language + unknown allowed; level 3 = last resort, but NEVER a known other language */
 function gateOk(x, G, level) {
-  if (level >= 3) return true;
-  const a = tArt(x.author);
-  if (G.lang && !G.arts.has(a)) { const L = tLang(x); if (L !== '?' && L !== G.lang) return false }
+  if (G.lang) {
+    const L = langOf(x);
+    if (L !== '?' && L !== G.lang) return false;
+    // unknown language: at strict levels only if it is the same artist or very close in YouTube's related list
+    if (L === '?' && level < 2 && !G.arts.has(tArt(x.author)) && !(x._r != null && x._r < 8)) return false;
+  }
   if (level >= 2) return true;
   if (G.era >= 0) { const e = tEra(x); if (e >= 0 && Math.abs(e - G.era) >= 2) return false }
   if (G.grp) { const g = tMoodGrp(tMoodL(x)); if (g && g !== G.grp) return false }
@@ -1611,8 +1636,9 @@ async function moreLikeThis(level) {
       return true;
     };
     let fresh = [];
-    if (isPrem() && S.queue.length - S.qi > 1) { try { await lyMoodGet(t, 6000) } catch (e) {} }   // v25.18: read the lyrics of the playing song first (only when songs are still queued, so the music never waits)
-    const P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
+    if (isPrem() && S.queue.length - S.qi > 1) { try { await lyMoodGet(t, 6000); await lyMoodGet(seedGet(t), 3000) } catch (e) {} }   // v25.18: read the lyrics of the playing song first (only when songs are still queued, so the music never waits)
+    const seed = seedGet(t), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
+    { const L = langOf(seed), g = tMoodGrp(tMoodL(seed)); if (L !== '?') G.lang = L; if (g) G.grp = g; G.arts = new Set([tArt(seed.author)]) }   // language + mood follow the SEED song
     const pass = x => gateOk(x, G, level);
     try {   // v25.16: same language + same era (new/old) + same mood, for EVERYONE; Premium additionally ranks by taste
       const prem = isPrem();
