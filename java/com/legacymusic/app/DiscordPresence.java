@@ -18,6 +18,7 @@ public final class DiscordPresence {
     private static final Handler H = new Handler(Looper.getMainLooper());
     private static boolean ok = false, inited = false, ready = false, authRunning = false, ticking = false;
     private static long lastAuthTry = 0;
+    private static boolean refreshTried = false;
     private static Context app;
     private static Activity act;
     private static String access = "", refresh = "";
@@ -81,7 +82,12 @@ public final class DiscordPresence {
             ok = true;
             access = sp().getString("access", "");
             refresh = sp().getString("refresh", "");
-            if (!access.isEmpty()) nConnect(access);
+            // Discord access tokens expire (about 7 days): refresh an old one BEFORE connecting
+            long exp = sp().getLong("exp", 0);
+            if (!access.isEmpty()) {
+                if (!refresh.isEmpty() && System.currentTimeMillis() > exp - 86_400_000L) { refreshTried = true; toast("refreshing login"); nRefresh(refresh); }
+                else nConnect(access);
+            }
             if (!ticking) { ticking = true; H.post(TICK); }
             Log.i(TAG, "Discord presence ready (token saved: " + !access.isEmpty() + ")");
             toast(access.isEmpty() ? "SDK loaded - login needed" : "SDK loaded - connecting");
@@ -215,12 +221,17 @@ public final class DiscordPresence {
         if (ready) toast("connected - status will show");
         else if (a != null && !a.isEmpty() && !"0".equals(a)) toast("connection error " + a + " (status " + status + ")");
         if (ready) { sentKey = ""; lastSendAt = 0; push(); }
+        // disconnected with an error: the saved token may be dead -> try one refresh
+        else if (status == 0 && a != null && !"0".equals(a) && !refreshTried && !refresh.isEmpty()) {
+            refreshTried = true;
+            H.post(new Runnable() { @Override public void run() { try { nRefresh(refresh); } catch (Throwable ignore) {} } });
+        }
     }
     public static void onToken(String acc, String ref, long expiresIn) {
         authRunning = false;
         toast("login OK");
         access = acc; refresh = ref;
-        sp().edit().putString("access", acc).putString("refresh", ref).apply();
+        sp().edit().putString("access", acc).putString("refresh", ref).putLong("exp", System.currentTimeMillis() + expiresIn * 1000L).apply();
         nConnect(acc);
     }
     public static void onAuthFail(String why, String b, long isRefresh) {
@@ -228,6 +239,9 @@ public final class DiscordPresence {
         Log.w(TAG, "auth failed: " + why);
         toast("login failed: " + why);
         if (isRefresh == 1) { access = ""; sp().edit().remove("access").apply(); }
+    }
+    public static void onPresence(String error, String b, long success) {
+        toast(success == 1 ? "song sent to Discord" : "song rejected: " + error);
     }
     public static void onExpired(String a, String b, long n) {
         if (!refresh.isEmpty()) nRefresh(refresh);
