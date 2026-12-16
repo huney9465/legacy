@@ -69,7 +69,7 @@ jobs:
         run: |
           unzip -l LegacyMusic.apk | grep -E "lib/arm64-v8a/(liblmpresence|libdiscord_partner_sdk)\.so" | tee /tmp/pres.txt
           test "$(wc -l < /tmp/pres.txt)" -ge 2 || { echo "::error::Discord presence libs are NOT in the APK (see the presence / NDK steps above)"; exit 1; }
-          unzip -p LegacyMusic.apk AndroidManifest.xml | strings | grep -q "discord-1522619721659318353" || { echo "::error::Discord login redirect missing in manifest"; exit 1; }
+          unzip -p LegacyMusic.apk AndroidManifest.xml | strings -el | grep -q "discord-1522619721659318353" || { echo "::error::Discord login redirect missing in manifest"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
