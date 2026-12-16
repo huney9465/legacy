@@ -1314,7 +1314,7 @@ async function moreForce() {
 /* ───────── v24.3 AUTO PLAYLISTS: Legacy Cloud makes the public "Top ..." playlists by itself (server: auto_playlists.py) ───────── */
 function apCount(t, my) {   // a song that really played for 30 s counts as one listen
   lyMoodWarm(t);   // v25.18: read its lyrics now, so the autoplay already knows its mood
-  setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; try { vibeLearn(t) } catch (e) {} const v = ytId(t); if (!v) return;
+  setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; try { vibeLearn(t) } catch (e) {} aiLearn(t, true); const v = ytId(t); if (!v) return;
     api('/api/app/played', { method: 'POST', body: { v, title: t.title || '', author: t.author || '', thumbnail: t.thumbnail || '', duration: t.duration || 0, lang: (() => { try { const L_ = langOf(t); return L_ && L_ !== '?' ? L_ : '' } catch (e) { return '' } })() } }).catch(() => {}) } catch (e) {} }, 30000);   // v25.20: lang = language of the song (pa/hi/en/...), so the server can build Top <language> songs
 }
 const apCards = (list, country) => `<h2>Made for you <small>Top songs${country ? ' in ' + esc(country) : ''}</small></h2><div class="cards">${list.map(p => `<button class="card" data-a="open-ap" data-id="${esc(p.id)}"><span class="cv" style="${bgi(p.cover)}"><b><svg viewBox="0 0 24 24">${PLAY}</svg></b></span><span class="t">${esc(p.name)}${p.hidden ? ' (hidden)' : ''}</span><span class="s">${p.count} songs</span></button>`).join('')}</div>`;
@@ -1375,6 +1375,7 @@ function vibeLearn(t) { try { const a = tArt(t.author); if (a) vibeSave(vibeAdd(
 let _alang = null;
 const alGet = () => _alang || (_alang = jget('lm-alang', {}) || {});
 function langOf(x) {
+  const H = slGet()[lyKey(x)]; if (H) return H;   // the words of the song itself are the strongest proof
   const L = tLang(x); if (L !== '?') return L;
   const a = tArt(x.author), c = tClusterOf(a); if (c) return c.slice(0, 2);
   const e = alGet()[a]; if (!e) return '?';
@@ -1389,6 +1390,38 @@ function langLearn(list) {
     store.set('lm-alang', JSON.stringify(A));
   } catch (e) {}
 }
+/* LANGUAGE FROM THE LYRICS: a title like "Starboy" says nothing about the language, the words do (script, else very common words of that language) */
+let _slang = null;
+const slGet = () => _slang || (_slang = jget('lm-slang', {}) || {});
+const LW = {
+  en: /\b(the|you|and|your|my|is|it|that|me|this|what|don't|i'm|can't|when|with|all|just|like|know)\b/g,
+  pa: /\b(nu|tu|te|ni|ve|vich|naal|tainu|mainu|da|di|de|kudi|kudiye|jatt|jatti|sohniye|gall|gallan|karda|kardi|hunda|ho gaya|nahio|ohne|sanu|tuhanu|kithe|ikk)\b/g,
+  hi: /\b(hai|hain|nahi|nahin|kya|tum|tumhe|mujhe|mujhko|mein|se|ko|ka|ki|ke|hum|kyun|kaise|tha|thi|raha|rahi|hoon|aur|yeh|woh|liye)\b/g
+};
+function lyLang(text) {
+  const s = String(text || ''); if (s.length < 60) return '';
+  const n = re => (s.match(re) || []).length, words = n(/[\p{L}\p{M}']+/gu); if (words < 20) return '';
+  for (const [k, re] of [['pa', /[\u0A00-\u0A7F]+/g], ['hi', /[\u0900-\u097F]+/g], ['ta', /[\u0B80-\u0BFF]+/g], ['te', /[\u0C00-\u0C7F]+/g], ['ko', /[\uAC00-\uD7AF]+/g]]) if (n(re) > words * .3) return k;
+  const l = s.toLowerCase().replace(/’/g, "'"), c = {}; for (const k in LW) c[k] = (l.match(LW[k]) || []).length;
+  // Punjabi and Hindi share words; the words only one of them uses decide between the two
+  const [a, b] = Object.keys(c).sort((x, y) => c[y] - c[x]);
+  return c[a] >= words * .08 && c[a] >= c[b] * 1.25 ? a : '';
+}
+function langPut(t, L) {
+  if (!L) return; const H = slGet(); H[lyKey(t)] = L;
+  const keys = Object.keys(H); if (keys.length > 500) for (const k of keys.slice(0, keys.length - 500)) delete H[k];
+  store.set('lm-slang', JSON.stringify(H));
+  const a = tArt(t.author); if (a) { const A = alGet(), e = A[a] || (A[a] = {}); e[L] = (e[L] || 0) + 1; store.set('lm-alang', JSON.stringify(A)) }
+}
+/* language of one song, reading its lyrics when needed (this also learns its mood). '?' = not known */
+async function langGet(t, ms) {
+  if (!slGet()[lyKey(t)] && t && t.title && navigator.onLine) {
+    const job = (async () => { try { const d = await lyricsFallback(t); if (!d) return; const text = d.plain || (d.lines || []).map(x => x.x).join('\n'); langPut(t, lyLang(text)); if (!LYM.has(lyKey(t))) lyMoodPut(lyKey(t), lyMoodAnalyze(text), tArt(t.author)) } catch (e) {} })();
+    await Promise.race([job, new Promise(r => setTimeout(r, ms || 6000))]);
+  }
+  return langOf(t);
+}
+const langResolve = list => Promise.all(list.slice(0, 24).map(x => langGet(x, 5000)));
 /* the SEED = the last song the person picked themselves; autoplay stays close to it instead of drifting song by song */
 const seedSet = t => { try { if (t) store.set('lm-seed', JSON.stringify({ title: t.title, author: t.author })) } catch (e) {} };
 const seedGet = t => { const x = jget('lm-seed', null); return x && x.title ? x : t };
@@ -1476,17 +1509,14 @@ function gateProfile(t, P) {
   if (dw > cw + lw2) grp = 'devo';
   else if (cw > 0 && lw2 > 0 && Math.min(cw, lw2) / Math.max(cw, lw2) > .2) grp = '';
   else grp = cw > lw2 * 1.5 ? 'calm' : lw2 > cw * 1.5 ? 'loud' : tMoodGrp(tMoodL(t));   // the words (lyrics) decide, the title is the last guess
-  return { lang: sl !== '?' ? sl : P.topLang, era, grp, arts: new Set(Object.keys(P.art)) };
+  return { lang: sl !== '?' ? sl : '', era, grp, arts: new Set(Object.keys(P.art)) };
 }
 /* level 0-1 = strict (language + era + mood); level 2 = language + unknown allowed; level 3 = last resort, but NEVER a known other language */
 function gateOk(x, G, level) {
   if (G.energy != null && !energyOk(x, G, level)) return false;
-  if (G.lang) {
-    const L = langOf(x);
-    if (L !== '?' && L !== G.lang) return false;
-    // unknown language: at strict levels only if it is the same artist or very close in YouTube's related list
-    if (L === '?' && level < 2 && !G.arts.has(tArt(x.author)) && !(x._r != null && x._r < 8)) return false;
-  }
+  const L = langOf(x), same = G.arts.has(tArt(x.author));
+  if (G.lang) { if (L !== G.lang && !(L === '?' && same)) return false }
+  else if (!same) return false;   // language of the playing song not known: stay with its artist instead of guessing
   if (level >= 2) return true;
   if (G.era >= 0) { const e = tEra(x); if (e >= 0 && Math.abs(e - G.era) >= 2) return false }
   if (G.grp) { const g = tMoodGrp(tMoodL(x)); if (g && g !== G.grp) return false }
@@ -1575,8 +1605,21 @@ async function lyricsRerank(fresh, t, P) {
   const top = fresh.map(c => ({ c, s: tasteScore(c, P) })).sort((x, y) => y.s - x.s).slice(0, 10).map(o => o.c);
   await Promise.all(top.map(c => lyMoodGet(c, 7000)));
 }
+/* LOCAL AI: a tiny model that lives on the phone. A song heard for 30 s = "liked", a skip in the first 25 s = "not liked".
+   It learns a weight for every artist, artist group, mood and language, and reorders the next songs. It never changes the language filter. */
+let _ai = null;
+const aiGet = () => _ai || (_ai = jget('lm-ai', {}) || {});
+const aiFeats = t => { const a = tArt(t.author), c = tClusterOf(a), L = langOf(t) + ':';   // every language has its OWN likes: English taste never moves Punjabi or Hindi songs
+  return ['a:' + a, 'l'].concat(c ? ['c:' + c] : [], Object.keys(tMoodL(t)).map(m => 'm:' + m)).map(f => L + f) };
+const aiScore = t => { const W = aiGet(); return 1 / (1 + Math.exp(-aiFeats(t).reduce((s, f) => s + (W[f] || 0), 0))) };   // 0..1, 0.5 = no opinion
+function aiLearn(t, liked) {
+  try { const W = aiGet(), d = (liked ? 1 : 0) - aiScore(t); for (const f of aiFeats(t)) W[f] = Math.max(-3, Math.min(3, (W[f] || 0) + .3 * d));
+    const k = Object.keys(W); if (k.length > 600) for (const x of k.slice(0, k.length - 600)) delete W[x]; store.set('lm-ai', JSON.stringify(W)) } catch (e) {}
+}
+const aiRank = list => list.map((x, i) => [x, i - 12 * (aiScore(x) - .5)]).sort((p, q) => p[1] - q[1]).map(p => p[0]);
 function tasteSkip() {
-  const t = S.cur; if (!t || !isPrem() || !(au.currentTime < 25)) return;
+  const t = S.cur; if (!t || !(au.currentTime < 25)) return;
+  aiLearn(t, false); if (!isPrem()) return;
   const l = jget('lm-skip', []); l.unshift({ a: tArt(t.author) }); store.set('lm-skip', JSON.stringify(l.slice(0, 40)));
 }
 function tasteBuild(t) {
@@ -1596,7 +1639,7 @@ function tasteBuild(t) {
   { const pl = Object.assign({}, P.lang); delete pl['?']; P.topLang = top(pl) || ''; } P.topMood = top(P.mood); return P;
 }
 function tasteScore(c, P) {
-  const L = tLang(c), mv = tMoodL(c), a = tArt(c.author), lw = (P.lang[L] || 0) / P.lt; let s = 0;
+  const L = langOf(c), mv = tMoodL(c), a = tArt(c.author), lw = (P.lang[L] || 0) / P.lt; let s = 0;
   s += L === '?' ? 0 : (lw >= .5 ? 4 * lw : (lw > 0 ? 2 * lw : -3));              // same language as what they play now (unknown = neutral)
   let m = 0, mn = 0; for (const k in mv) { m += (P.mood[k] || 0) / P.mt; mn++ } s += mn ? 3 * m / mn : 0;   // same mood / vibe
   s += Math.min(2.2, ((P.art[a] || 0) / P.at) * 3.5);                               // artists they stay with
@@ -1678,39 +1721,34 @@ async function moreLikeThis(level) {
     };
     let fresh = [];
     if (isPrem() && S.queue.length - S.qi > 1) { try { await lyMoodGet(t, 6000); await lyMoodGet(seedGet(t), 3000) } catch (e) {} }   // v25.18: read the lyrics of the playing song first (only when songs are still queued, so the music never waits)
-    const seed = seedGet(t), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
-    { const L = langOf(seed), g = tMoodGrp(tMoodL(seed)); if (L !== '?') G.lang = L; if (g) G.grp = g; G.arts = new Set([tArt(seed.author)]) }   // language + mood follow the SEED song
+    const seed = seedGet(t), seedLang = await langGet(seed, 7000), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
+    { const L = seedLang, g = tMoodGrp(tMoodL(seed)); G.lang = L !== '?' ? L : ''; P.lang = G.lang ? { [G.lang]: 1 } : {}; P.lt = 1; P.topLang = G.lang; if (g) G.grp = g; G.arts = new Set([tArt(seed.author)]) }   // language + mood follow the SEED song
     const E = G.energy = seedEnergy(seed); if (G.grp !== 'devo') G.grp = E === 0 ? 'calm' : E === 2 ? 'loud' : '';
     for (const k of (E === 2 ? ['sad', 'chill', 'love'] : E === 0 ? ['party', 'hype'] : ['sad', 'chill'])) delete P.mood[k];   // ranking follows the seed, no more mixing in the opposite mood
     const pass = x => gateOk(x, G, level);
     try {   // v25.16: same language + same era (new/old) + same mood, for EVERYONE; Premium additionally ranks by taste
       const prem = isPrem();
-      let d = null; try { d = await api('/api/app/related?' + new URLSearchParams({ v: ytId(t), title: t.title || '', author: t.author || '', ex: ids, limit: '30', av: CV })) } catch (e) { d = null }   // FIX: server/YouTube error on /related no longer skips the searches below
-      const rel = arr(d && d.songs).map(nt); rel.forEach((x, i) => { x._r = i });   // _r = place in YouTube's related list (0 = closest)
-      artObserve(rel); peerLearn(t, rel);                                       // learn vibe + peers of every artist seen
-      fresh = oneEach(rel.filter(keep)).filter(pass);
-      if (prem || E !== 1 || fresh.length < 8) {   // v25.17: several searches made from the SAME language + era + mood(s) + similar artists (Premium); others only when too few matched
-        try {
-          const eq = energyQueries(G), qs = eq.concat(tasteQueries(G, P, t, prem).filter(q => E === 0 || !/\b(sad|lofi|chill)\b/.test(q)));
-          const rs = await Promise.all(qs.map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
-          const have = new Set(fresh.map(x => x.uri || fb(x)));
-          for (const [qn, d2] of rs.entries()) {
-            if (!d2) continue;
-            const sr = arr(d2.songs).map(nt); sr.forEach((x, i) => { x._r = 15 + i; if (qn < eq.length) x._e = E }); artObserve(sr);
-            const add = oneEach(sr.filter(keep)).filter(x => !have.has(x.uri || fb(x)) && pass(x));
-            add.forEach(x => have.add(x.uri || fb(x))); fresh = fresh.concat(add);
-          }
-        } catch (e) {}
-      }
+      // the app chooses the next songs itself: its own searches from the language, mood, era and artist of the playing song
+      const eq = energyQueries(G), ln = TLN[G.lang] || '';
+      const own = [seed.author ? `${seed.author} songs` : '', seed.author ? `${ln} songs like ${seed.author}`.trim() : ''];
+      const qs = [...new Set(own.concat(eq, tasteQueries(G, P, t, true)).filter(q => q && (E === 0 || !/\b(sad|lofi|chill)\b/.test(q))))].slice(0, 7);
+      const rs = await Promise.all(qs.map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
+      let pool = [];
+      rs.forEach((d2, qn) => { if (!d2) return; const sr = arr(d2.songs).map(nt); sr.forEach((x, i) => { x._r = i + (qn < 2 ? 0 : 8); if (eq.includes(qs[qn])) x._e = E }); artObserve(sr); pool = pool.concat(sr.filter(keep)) });
+      pool = oneEach(pool.sort((a, b) => a._r - b._r));   // round robin over the searches, one upload per song
+      peerLearn(t, pool.filter(x => langOf(x) === G.lang));
+      await langResolve(pool.filter(x => langOf(x) === '?'));
+      fresh = pool.filter(pass);
+      if (!prem) { const n = {}; fresh = fresh.filter(x => { const a = tArt(x.author); return (n[a] = (n[a] || 0) + 1) <= 4 }) }
       if (prem) { try { await lyricsRerank(fresh, t, P) } catch (e) {} try { fresh = tasteRank(fresh, P, t) } catch (e) {} }
-      fresh = fresh.filter(x => energyOk(x, G, level));   // again: lyrics read just now may show a song is sad
+      fresh = aiRank(fresh.filter(x => energyOk(x, G, level)));   // again: lyrics read just now may show a song is sad
       fresh = fresh.sort((a, b) => (energyOf(b) === E) - (energyOf(a) === E)).slice(0, 14);
     } catch (e) {}
     if (!fresh.length) {   // older server: search for the SONG itself (never for the trending / search page it was opened from)
       for (const qq of (wide ? [`${t.author} best songs`, `${t.author} new songs`, `top songs like ${t.title}`, `${t.title}`] : [`${t.title} ${t.author}`, `${t.author} songs`, `${t.author} hits`])) {
         if (!qq.trim()) continue;
         let d = null; try { d = await api('/api/music/search?query=' + encodeURIComponent(qq.trim())) } catch (e) { continue }   // FIX: one failed query tries the next one
-        fresh = oneEach(arr(d && d.songs).map(nt).filter(keep)).filter(pass).slice(0, 12);
+        const found = oneEach(arr(d && d.songs).map(nt).filter(keep)); await langResolve(found.filter(x => langOf(x) === '?')); fresh = found.filter(pass).slice(0, 12);
         if (fresh.length) break;
       }
     }
