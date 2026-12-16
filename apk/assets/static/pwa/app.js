@@ -95,6 +95,7 @@ class NativeAudio {
       if (!this._paused && Date.now() - this._cmdTs > 8000) { this._paused = true; this._emit('pause') }
       return;
     }
+    const was = this.currentTime, wasD = this._d;                // position / length BEFORE this snapshot (of the song that was playing)
     const now = performance.now(), fresh = Date.now() - this._cmdTs > 700;
     this._s = j.s; this._p = j.p; this._tAt = now - (j.t || 0); this._b = j.b || 0; this._nx = j.nx || '';
     this._d = j.d > 0 ? j.d / 1000 : NaN;
@@ -103,16 +104,33 @@ class NativeAudio {
     /* the native player moved on by itself (the next queued song started, maybe several songs while this page was throttled in the
        background): the page hands over and catches its queue up (see the 'ended' handler) */
     if (j.u && j.u !== this._src && this._known.has(j.u) && this._advSeen !== j.u) {
+      if (this._cutShort(was - (j.p || 0) / 1000, wasD)) return;   // the old song's stream ended too early: play the rest of it, not the next song
       this._advSeen = j.u; this._advUrl = j.u; this._adopt = true; this._ended = true; this._emit('ended');
     }
     for (const e of (j.ev || [])) {
-      if (e === 'ended') { this._ended = true; this._emit('ended') }
+      if (e === 'ended') { if (this._cutShort((j.p || 0) / 1000, this._d)) return; this._ended = true; this._emit('ended') }
       else if (e === 'error') { this._err = { code: 4, message: j.er || 'native error' }; this._emit('error') }
       else if (e === 'loadedmetadata' || e === 'seeked' || e === 'waiting') this._emit(e);
       else if (e === 'playing' && !this._paused) this._emit('playing');
     }
     if (fresh && pw === this._paused) { this._paused = !pw; this._emit(pw ? 'play' : 'pause') }   // paused / resumed from outside (audio focus, lock screen, headset)
     if (!this._paused && this._s === 3) this._emit('timeupdate');
+  }
+  /* A stream that is cut off (server / network closed it early) looks like a normal end to ExoPlayer, and the short file stays in its cache.
+     So if a song "ends" more than 5 s before its real length, it is loaded again from that point. The extra &rt= gives it a new cache key,
+     so the broken cached copy is not used again. At most 2 tries per song, then the queue goes on as before. */
+  _cutShort(pos, dur) {
+    if (!(dur > 0) || !(pos > 1) || dur - pos <= 5) return false;
+    const base = this._src.replace(/&rt=\d+/g, '');
+    if (this._rtUrl !== base) { this._rtUrl = base; this._rtN = 0 }
+    if (this._rtN >= 2) return false;
+    this._rtN++;
+    this._src = base + '&rt=' + Date.now();
+    this._ended = false; this._err = null; this._adopt = false; this._advSeen = '';
+    this._cmdTs = this._loadTs = Date.now();
+    this._p = pos * 1000; this._tAt = performance.now(); this._s = 2;
+    this._nativeLoad(this._src, Math.floor(pos * 1000), false);
+    return true;
   }
   /* ── the <audio> surface that app.js uses ── */
   get paused() { return this._mode === 'd' ? this.el.paused : this._paused }
