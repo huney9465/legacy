@@ -64,7 +64,7 @@ public final class DiscordPresence {
             Class<?> c = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
             c.getMethod("setEngineActivity", Activity.class).invoke(null, a);
         } catch (Throwable t) { Log.w(TAG, "setEngineActivity: " + t); }
-        if (ok && access.isEmpty()) { lastAuthTry = 0; maybeAuthorize(); } else if (ok) push();   // ask for the Discord login as soon as the app is open
+        if (ok && access.isEmpty()) { lastAuthTry = 0; maybeAuthorize(); } else if (ok) { if (!ready) reconnect(); push(); }   // ask for the Discord login as soon as the app is open
     }
 
     public static synchronized void detach(Activity a) { if (act == a) act = null; }
@@ -135,6 +135,18 @@ public final class DiscordPresence {
         H.post(new Runnable() { @Override public void run() { try { nAuthorize(); } catch (Throwable t) { authRunning = false; toast("login failed to start: " + t); } } });
     }
 
+    private static long lastReconnect = 0;
+    /** the connection to Discord dropped (network change, Discord restart, sleep): connect again with the saved token (max once per 15 s) */
+    private static void reconnect() {
+        try {
+            if (!ok || access.isEmpty()) return;
+            long now = System.currentTimeMillis();
+            if (now - lastReconnect < 15_000) return;
+            lastReconnect = now;
+            nConnect(access);
+        } catch (Throwable t) { Log.w(TAG, "reconnect: " + t); }
+    }
+
     private static String cut(String s, int n) { return s == null ? "" : (s.length() > n ? s.substring(0, n) : s); }
 
     /** the 11-character YouTube id of the playing song, taken from the key "uri|id|thumbnail" that the web app sends (empty if unknown) */
@@ -158,6 +170,14 @@ public final class DiscordPresence {
         return u.length() > 480 ? "" : u;
     }
 
+    /** wraps an image url in a 512x512 square: crop = true fills the square (for art that is already square inside a wider frame), crop = false shows the WHOLE picture with dark bars */
+    private static String fitSquare(String u, boolean crop) {
+        try {
+            String r = "https://wsrv.nl/?url=" + java.net.URLEncoder.encode(u, "UTF-8") + "&w=512&h=512&fit=" + (crop ? "cover" : "contain") + "&cbg=0b0b10&output=jpg&q=90";
+            return r.length() > 480 ? u : r;
+        } catch (Throwable t) { return u; }
+    }
+
     /** the real cover of the playing song: key part 3 (the song's own thumbnail), then the url the app sent */
     private static String keyThumb() {
         try { String[] p = pKey.split("\\|", -1); if (p.length > 2) return absUrl(p[2]); } catch (Throwable ignore) {}
@@ -179,10 +199,17 @@ public final class DiscordPresence {
         if (!song.equals(seenSong)) { seenSong = song; songSeenAt = now; }
 
         // cover priority: YouTube thumbnail > the song's own thumbnail (key) > url sent by the app > last good cover of THIS song > app logo (last resort)
+        // v25.20: Discord always crops the big picture to a SQUARE from the centre, so a 16:9 video thumbnail (and hqdefault, which also has black bars)
+        // showed only a middle strip. Now: square album art stays as it is, "- Topic" art is cropped from its own square, and every other
+        // thumbnail is shown WHOLE (letterboxed inside the square) - like Spotify.
         String img = "";
-        if (!id.isEmpty()) img = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
-        if (img.isEmpty()) img = keyThumb();
-        if (img.isEmpty()) img = absUrl(pImage);
+        String kt = keyThumb();
+        boolean sq = kt.contains("googleusercontent.com") || kt.contains("ggpht.com") || kt.contains("mzstatic.com");   // already a square cover
+        boolean topic = pArtist != null && pArtist.toLowerCase().endsWith("- topic");
+        if (sq) img = kt;
+        else if (!id.isEmpty()) img = topic ? fitSquare("https://i.ytimg.com/vi/" + id + "/hqdefault.jpg", true) : fitSquare("https://i.ytimg.com/vi/" + id + "/mqdefault.jpg", false);
+        if (img.isEmpty() && !kt.isEmpty()) img = fitSquare(kt, false);
+        if (img.isEmpty()) { String u = absUrl(pImage); if (!u.isEmpty()) img = fitSquare(u, false); }
         if (!img.isEmpty()) { goodSong = song; goodImg = img; }
         else if (song.equals(goodSong) && !goodImg.isEmpty()) img = goodImg;   // never fall back to the logo once this song had a real cover
         else img = SITE + "/static/pwa/icon-512.png";
@@ -220,11 +247,15 @@ public final class DiscordPresence {
         Log.i(TAG, "client status " + status + " error " + a);
         if (ready) toast("connected - status will show");
         else if (a != null && !a.isEmpty() && !"0".equals(a)) toast("connection error " + a + " (status " + status + ")");
-        if (ready) { sentKey = ""; lastSendAt = 0; push(); }
+        if (ready) { refreshTried = false; sentKey = ""; lastSendAt = 0; push(); }
         // disconnected with an error: the saved token may be dead -> try one refresh
         else if (status == 0 && a != null && !"0".equals(a) && !refreshTried && !refresh.isEmpty()) {
             refreshTried = true;
             H.post(new Runnable() { @Override public void run() { try { nRefresh(refresh); } catch (Throwable ignore) {} } });
+        }
+        // disconnected WITHOUT an error (network drop etc.): the old code never connected again until the app process was killed
+        else if (status == 0 && !access.isEmpty()) {
+            H.postDelayed(new Runnable() { @Override public void run() { if (!ready) reconnect(); } }, 5000);
         }
     }
     public static void onToken(String acc, String ref, long expiresIn) {
@@ -238,7 +269,7 @@ public final class DiscordPresence {
         authRunning = false;
         Log.w(TAG, "auth failed: " + why);
         toast("login failed: " + why);
-        if (isRefresh == 1) { access = ""; sp().edit().remove("access").apply(); }
+        if (isRefresh == 1) { access = ""; refresh = ""; sp().edit().remove("access").remove("refresh").apply(); lastAuthTry = 0; maybeAuthorize(); }
     }
     public static void onPresence(String error, String b, long success) {
         toast(success == 1 ? "song sent to Discord" : "song rejected: " + error);
