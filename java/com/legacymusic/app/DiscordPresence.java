@@ -46,6 +46,7 @@ public final class DiscordPresence {
     private static native void nClear();
 
     private DiscordPresence() {}
+    static volatile String rawTitle = "";   // full video title of the playing song
 
     private static void toast(final String msg) {
         if (!DEBUG || app == null) return;
@@ -193,6 +194,12 @@ public final class DiscordPresence {
 
     private static String words(String s) { return String.valueOf(s).toLowerCase(java.util.Locale.ROOT).replaceAll("[^\\p{L}\\p{M}\\p{N}]+", " ").trim(); }
 
+    /** one part of "Singer | Song | Label" is exactly the song name */
+    private static boolean hasPart(String title, String name) {
+        for (String part : String.valueOf(title).split("\\||•| - | – |: ")) if (clean(part).equals(name)) return true;
+        return false;
+    }
+
     /** uploaded by somebody else (no artist name anywhere): one part of the video title is exactly the song name AND the length is the same (3 s) */
     static boolean sameLength(String title, String track, long ms, long durMs) {
         String name = clean(track);
@@ -204,7 +211,7 @@ public final class DiscordPresence {
     /** is this catalogue entry the playing song? the title must match and at least one artist name must appear in what YouTube says */
     static boolean sameSong(String title, String artist, String track, String by) {
         String t = " " + clean(title) + " ", a = " " + clean(artist) + " ", name = clean(track), all = " " + words(title) + " ";
-        if (name.isEmpty() || !t.contains(" " + name + " ")) return false;
+        if (name.isEmpty() || !(t.contains(" " + name + " ") || hasPart(title, name))) return false;
         for (String one : by.split(",|&| x | X ")) {
             String n = clean(one);
             if (!n.isEmpty() && (a.contains(" " + n + " ") || all.contains(" " + n + " "))) return true;
@@ -227,7 +234,9 @@ public final class DiscordPresence {
         String t = clean(title), a = clean(artist);
         String both = a.isEmpty() || t.contains(a) ? t : t + " " + a;
         String byLength = "";
-        for (String q : both.equals(t) ? new String[]{t} : new String[]{both, t}) {   // second try: the song name alone (re-uploads)
+        String[] p = String.valueOf(title).split("[|•]");
+        String two = p.length > 1 ? (clean(p[0]) + " " + clean(p[1])).trim() : t;   // "Singer | Song | Label"
+        for (String q : new java.util.LinkedHashSet<String>(java.util.Arrays.asList(both, t, two))) {   // full, song name alone (re-uploads), first two parts
             String term = java.net.URLEncoder.encode(q, "UTF-8");
             org.json.JSONArray r = new org.json.JSONObject(get("https://itunes.apple.com/search?media=music&entity=song&limit=15&country=IN&term=" + term)).getJSONArray("results");
             for (int i = 0; i < r.length(); i++) {
@@ -295,7 +304,7 @@ public final class DiscordPresence {
         boolean sq = kt.contains("googleusercontent.com") || kt.contains("ggpht.com") || kt.contains("mzstatic.com");   // already a square cover
         boolean topic = pArtist != null && pArtist.toLowerCase().endsWith("- topic");
         final String ak = pTitle + "\u0001" + pArtist;
-        lookUpArt(ak, pTitle, pArtist);
+        lookUpArt(ak, rawTitle.length() > 0 ? rawTitle : pTitle, pArtist);
         String art = ART.get(ak);
         if (art == null && ART_BUSY.contains(ak) && now - songSeenAt < 3000) {   // give the real cover a moment
             if (!pendingPush) { pendingPush = true; H.postDelayed(PUSH_LATER, 700); }
