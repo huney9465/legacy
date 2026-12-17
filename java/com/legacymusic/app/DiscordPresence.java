@@ -344,7 +344,7 @@ public final class DiscordPresence {
                 link = LISTEN + "?id=" + id + "&t=" + java.net.URLEncoder.encode(cut(pTitle, 80), "UTF-8") + "&a=" + java.net.URLEncoder.encode(cut(pArtist, 60), "UTF-8");
             } catch (Throwable t) { link = LISTEN + "?id=" + id; }
         }
-        nSetActivity(pTitle, pArtist, img, start, end, link, SITE + "/");
+        nSetActivity(pTitle, pArtist, img, start, end, link, link.isEmpty() ? "" : link + "&alb=1");   // v25.21: button 2 = Album of this song
     }
 
     // ---- called from native ----
