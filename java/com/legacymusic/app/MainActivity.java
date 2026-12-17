@@ -48,7 +48,7 @@ public final class MainActivity extends AppCompatActivity {
     private static WebViewAssetLoader sLoader;
     private static boolean sPlayReq;
     private static String sToken;
-    private static String[] sListen;   // v25.16: legacymusic://listen?id=..&t=..&a=.. (Discord / website 'Play on Legacy Music' link)
+    private static String[] sListen;   // {id, title, artist, "1" = open the album}   // v25.16: legacymusic://listen?id=..&t=..&a=.. (Discord / website 'Play on Legacy Music' link)
     private static WebView sWeb;
     private FileChooser chooser;
     private String[] pendingUpdate;
@@ -505,7 +505,7 @@ public final class MainActivity extends AppCompatActivity {
             return;
         }
         sListen = null;
-        js("window.lmListen && window.lmListen(" + JSONObject.quote(l[0]) + "," + JSONObject.quote(l[1]) + "," + JSONObject.quote(l[2]) + ")");
+        js("window.lmListen && window.lmListen(" + JSONObject.quote(l[0]) + "," + JSONObject.quote(l[1]) + "," + JSONObject.quote(l[2]) + "," + JSONObject.quote(l.length > 3 ? l[3] : "") + ")");
     }
 
     /* JADX INFO: Access modifiers changed from: private */
@@ -631,7 +631,8 @@ public final class MainActivity extends AppCompatActivity {
                     if (la.length() > 200) {
                         la = la.substring(0, 200);
                     }
-                    sListen = new String[]{lid, lt, la};
+                    String lalb = "1".equals(data.getQueryParameter("alb")) ? "1" : "";
+                    sListen = new String[]{lid, lt, la, lalb};
                     deliverListen();
                 }
             }
