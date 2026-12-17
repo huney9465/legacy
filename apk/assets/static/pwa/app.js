@@ -1333,7 +1333,9 @@ function recycle() {
   let L = langOf(cur); if (L === '?') L = histLang(cur) || '?'; const others = S.queue.filter((x, i) => i !== S.qi);
   let old = S.queue.slice(0, Math.max(0, S.qi - 10)).filter(x => langOf(x) === L);
   if (!old.length) old = others.filter(x => langOf(x) === L);
-  if (!old.length || L === '?') return false;   // v25.21: unknown language = never recycle (it could be another language)
+  if (!old.length && L === '?') old = others.filter(x => tArt(x.author) === tArt(cur.author));   // v25.21: language unknown -> first the same artist
+  if (!old.length) old = others;   // v25.21: the music must NEVER stop: last resort = any song of this session again
+  if (!old.length) return false;
   const add = old.slice().sort(() => Math.random() - .5).slice(0, 8);
   S.queue.push(...add); if (S.orig) S.orig.push(...add);
   return true;
@@ -1656,18 +1658,44 @@ async function lyricsRerank(fresh, t, P) {
   const top = fresh.map(c => ({ c, s: tasteScore(c, P) })).sort((x, y) => y.s - x.s).slice(0, 10).map(o => o.c);
   await Promise.all(top.map(c => lyMoodGet(c, 7000)));
 }
+/* v25.21 BEAT / GENRE: the beat of a song (0 slow, 1 medium, 2 fast, -1 unknown) from its genre (iTunes, free, cached on the phone), words in the title and its mood.
+   The autoplay keeps the beat close to the playing song (never a slow ballad after a fast banger), and the genre also teaches the local AI what the person likes. */
+const GN = new Map(Object.entries(jget('lm-genre', {}) || {}));
+function gnPut(k, g) { try { GN.set(k, g || '-'); if (GN.size > 500) for (const x of [...GN.keys()].slice(0, GN.size - 500)) GN.delete(x); store.set('lm-genre', JSON.stringify(Object.fromEntries(GN))) } catch (e) {} }
+const gnCached = t => { const v = GN.get(lyKey(t)); return v && v !== '-' ? v : '' };
+async function genreGet(t, ms) {
+  try {
+    const k = lyKey(t), c = GN.get(k); if (c !== undefined) return c === '-' ? '' : c;
+    if (!t || !t.title || !navigator.onLine) return '';
+    const nm = t.author || '', ti = String(t.title).replace(/\(.*?\)|\[.*?\]|\|.*$/g, '').trim(), b = songBase(ti);
+    const d = await ituJ(`/search?term=${encodeURIComponent(nm + ' ' + ti)}&media=music&entity=song&limit=6&country=IN`, ms || 4000); if (!d) return '';   // network problem: try again another time
+    const rs = arr(d.results).filter(x => x.primaryGenreName);
+    const h = rs.find(x => sameArtist(x.artistName, nm) && songBase(x.trackName) === b) || rs.find(x => sameArtist(x.artistName, nm) && b && songBase(x.trackName).includes(b));
+    const g = h ? String(h.primaryGenreName) : ''; gnPut(k, g); return g;
+  } catch (e) { return '' }
+}
+const B_SLOW = /\b(acoustic|piano|lofi|lo-fi|slowed|reverb|unplugged|lullaby|ballad|sleep)\b/, B_FAST = /\b(dance|edm|club|rave|bass boosted|dj|banger|hardstyle|workout|gym|turn up|party|trap|drill|bhangra)\b/;
+const G_FAST = /dance|electronic|house|techno|hip-?hop|rap|trap|metal|punk|hard rock|reggaeton|dubstep|trance|drum|k-?pop|bhangra/i, G_SLOW = /singer|songwriter|soul|jazz|blues|easy listening|classical|new age|ambient|acoustic|folk|vocal|instrumental|christian|gospel|relax|devotional|spiritual/i;
+function beatOf(x) {
+  const l = (String(x.title || '') + ' ' + String(x.author || '')).toLowerCase();
+  if (B_SLOW.test(l)) return 0; if (B_FAST.test(l)) return 2;
+  const g = gnCached(x), e = energyOf(x);
+  if (g) return G_FAST.test(g) ? 2 : G_SLOW.test(g) ? 0 : (e === 0 ? 0 : e === 2 ? 2 : 1);
+  return e === 0 ? 0 : e === 2 ? 2 : -1;
+}
+const beatClose = (x, SB) => { if (SB == null || SB < 0) return true; const b = beatOf(x); return b < 0 || Math.abs(b - SB) < 2 };
 /* LOCAL AI: a tiny model that lives on the phone. A song heard for 30 s = "liked", a skip in the first 25 s = "not liked".
    It learns a weight for every artist, artist group, mood and language, and reorders the next songs. It never changes the language filter. */
 let _ai = null;
 const aiGet = () => _ai || (_ai = jget('lm-ai', {}) || {});
 const aiFeats = t => { const a = tArt(t.author), c = tClusterOf(a), L = langOf(t) + ':';   // every language has its OWN likes: English taste never moves Punjabi or Hindi songs
-  return ['a:' + a, 'l'].concat(c ? ['c:' + c] : [], Object.keys(tMoodL(t)).map(m => 'm:' + m)).map(f => L + f) };
+  return ['a:' + a, 'l'].concat(c ? ['c:' + c] : [], Object.keys(tMoodL(t)).map(m => 'm:' + m), gnCached(t) ? ['g:' + gnCached(t).toLowerCase()] : []).map(f => L + f) };
 const aiScore = t => { const W = aiGet(); return 1 / (1 + Math.exp(-aiFeats(t).reduce((s, f) => s + (W[f] || 0), 0))) };   // 0..1, 0.5 = no opinion
 function aiLearn(t, liked) {
   try { const W = aiGet(), d = (liked ? 1 : 0) - aiScore(t); for (const f of aiFeats(t)) W[f] = Math.max(-3, Math.min(3, (W[f] || 0) + .3 * d));
     const k = Object.keys(W); if (k.length > 600) for (const x of k.slice(0, k.length - 600)) delete W[x]; store.set('lm-ai', JSON.stringify(W)) } catch (e) {}
 }
-const aiRank = list => list.map((x, i) => [x, i - 12 * (aiScore(x) - .5)]).sort((p, q) => p[1] - q[1]).map(p => p[0]);
+const aiRank = list => list.map((x, i) => [x, i - 16 * (aiScore(x) - .5)]).sort((p, q) => p[1] - q[1]).map(p => p[0]);
 function tasteSkip() {
   const t = S.cur; if (!t || !(au.currentTime < 25)) return;
   aiLearn(t, false); if (!isPrem()) return;
@@ -1699,6 +1727,7 @@ function tasteScore(c, P) {
   const h = P.hour; if ((h >= 23 || h < 5) && mv.chill) s += .8; if (h >= 5 && h < 9 && (mv.bhakti || mv.chill)) s += .6; if (h >= 17 && h < 23 && mv.party) s += .4;
   const calm = (P.mood.sad || 0) + (P.mood.chill || 0) + (P.mood.love || 0), loud = (P.mood.party || 0) + (P.mood.hype || 0);
   if (calm > loud * 1.5 && (mv.party || mv.hype)) s -= 1.5; if (loud > calm * 1.5 && (mv.sad || mv.chill)) s -= 1.5;   // no sudden mood jump
+  if (P.beat >= 0) { const b = beatOf(c); if (b >= 0) s += b === P.beat ? 1.2 : (Math.abs(b - P.beat) === 1 ? 0 : -3) }   // v25.21: same beat
   if (P.era >= 0) { const e = tEra(c); if (e >= 0) s += e === P.era ? 1.5 : (Math.abs(e - P.era) === 1 ? 0 : -3) }   // same era (new with new, old with old)
   if (c._r != null) s += Math.max(0, 2.6 - c._r * .1);                               // YouTube's own "related" order = the best vibe match comes first
   if (P.lv) { const cv = LYM.get(lyKey(c)); if (cv) s += (lyCos(P.lv, cv) - .35) * 5 }   // lyrics of the song vs lyrics of what is playing (-1.7 .. +3.2)
@@ -1832,6 +1861,7 @@ function histLang(t) {
 /* v25.21 VIBE CHECK: a trending / chart song is only taken when its vibe fits the song that plays (sad with sad, action with action, devotional with devotional).
    Its lyrics are read first (a few at the same time); a song whose mood is unknown is NOT taken for a sad / action seed. */
 function vibeFit(x, G) {
+  if (!beatClose(x, G.beat)) return false;   // a slow song after a fast one (or the other way round) is no trending 'fit'
   const e = energyOf(x), g = tMoodGrp(tMoodL(x));
   if (G.grp === 'devo') return g === 'devo';
   if (g === 'devo') return false;
@@ -1839,9 +1869,9 @@ function vibeFit(x, G) {
   if (G.energy === 0) return e === 0 || (g === 'calm' && e !== 2);
   return e !== 0;   // medium: anything but a sad song
 }
-async function vibeCheck(list, G) {
+async function vibeCheck(list, G, urgent) {
   const top = list.slice(0, 10);
-  try { await Promise.all(top.map(c => lyMoodGet(c, 6000))) } catch (e) {}
+  if (!urgent) { try { await Promise.all(top.map((c, i) => Promise.all([lyMoodGet(c, 6000), i < 6 ? genreGet(c, 4000) : null]))) } catch (e) {} }
   return top.filter(x => vibeFit(x, G));
 }
 let MIX = { seed: -1, round: 0 };
@@ -1861,9 +1891,10 @@ async function moreLikeThis(level) {
     /* v25.21 FIX (English song playing, Hindi / Punjabi comes): the SEED is the song the person tapped. Songs started any other way (a tap in 'Up next', a playlist
        that plays on, the notification, a restored song ...) never changed it, so the autoplay kept following an OLD seed in another language. Now, when the song that is
        playing has a different (known) language than the seed, the playing song becomes the seed. */
+    const urgent = S.queue.length - S.qi <= 1;   // v25.21: the music is about to run out -> no extra waiting for lyrics / charts
     let seed = seedGet(t);
     try {
-      if (seed && (seed.title !== t.title || seed.author !== t.author)) {
+      if (!urgent && seed && (seed.title !== t.title || seed.author !== t.author)) {
         const lt = await langGet(t, 5000), ls = await langGet(seed, 4000);
         if (lt !== '?' && ls !== '?' && lt !== ls) { seedSet(t); seed = seedGet(t) }
       }
@@ -1880,19 +1911,20 @@ async function moreLikeThis(level) {
     };
     let fresh = [];
     if (S.queue.length - S.qi > 1) { try { await lyMoodGet(t, 6000); await lyMoodGet(seedGet(t), 3000) } catch (e) {} }   // v25.18: read the lyrics of the playing song first (only when songs are still queued, so the music never waits)
-    const seedLang = await langGet(seed, 7000), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
+    const seedLang = await langGet(seed, urgent ? 2500 : 7000), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
     { const L = seedLang, g = tMoodGrp(tMoodL(seed)); G.lang = L !== '?' ? L : histLang(t); /* v25.21: language still unknown -> language of the songs played just before */ P.lang = G.lang ? { [G.lang]: 1 } : {}; P.lt = 1; P.topLang = G.lang; if (g) G.grp = g; G.arts = new Set([tArt(seed.author)]) }   // language + mood follow the SEED song
     const E = G.energy = seedEnergy(seed); if (G.grp !== 'devo') G.grp = E === 0 ? 'calm' : E === 2 ? 'loud' : '';
     for (const k of (E === 2 ? ['sad', 'chill', 'love'] : E === 0 ? ['party', 'hype'] : ['sad', 'chill'])) delete P.mood[k];   // ranking follows the seed, no more mixing in the opposite mood
     const pass = x => gateOk(x, G, level);
     try {   // v25.16: same language + same era (new/old) + same mood, for EVERYONE; Premium additionally ranks by taste
       const prem = isPrem();
+      const seedG = urgent ? gnCached(seed) : await genreGet(seed, 3500); G.beat = beatOf(seed); P.beat = G.beat;   // v25.21: genre + beat of the playing song
       // the app chooses the next songs itself: its own searches from the language, mood, era and artist of the playing song
       const eq = energyQueries(G), ln = TLN[G.lang] || '';
       const own = [seed.author ? `${seed.author} songs` : '', seed.author ? `${ln} songs like ${seed.author}`.trim() : ''];
       if (MIX.seed !== seedNo()) MIX = { seed: seedNo(), round: 0 };
       const first = MIX.round === 0, yr = new Date().getFullYear(), a = seed.author || '';
-      const more = [a && `${a} hits official`, ln && `${ln} new songs ${yr}`, `songs like ${seed.title || ''}`, ln && `${ln} superhit songs`, a && `${a} latest songs`, ln && `best ${ln} songs ${yr - 1}`, ln && `${ln} all time biggest hits`, ln && `${ln} popular artists songs`].filter(Boolean);   // v25.21: no language = no generic search (it returned Indian songs); + 'biggest hits' for the big songs in between
+      const more = [a && `${a} hits official`, seedG && a && `${ln} ${seedG} songs like ${a}`.replace(/\s+/g, ' '), ln && `${ln} new songs ${yr}`, `songs like ${seed.title || ''}`, ln && `${ln} superhit songs`, a && `${a} latest songs`, ln && `best ${ln} songs ${yr - 1}`, ln && `${ln} all time biggest hits`, ln && `${ln} popular artists songs`].filter(Boolean);   // v25.21: no language = no generic search (it returned Indian songs); + 'biggest hits' for the big songs in between
       const at = (MIX.round * 3) % more.length, turn = more.slice(at).concat(more.slice(0, at));   // every round asks different questions, so the list never runs dry
       const qs = [...new Set((first ? own : []).concat(turn.slice(0, 3), ln ? eq : [], tasteQueries(G, P, t, true), own).map(q => String(q || '').trim()).filter(q => q && (ln || (a && q.toLowerCase().includes(a.toLowerCase())) || /songs like/.test(q)) && (E === 0 || !/\b(sad|lofi|chill)\b/.test(q))).map(q => ver ? `${q} ${ver}` : q))].slice(0, 8);
       const tq = ln ? [`${ln} trending ${ver} songs ${yr}`, `most popular ${ln} ${ver} songs official`].map(q => q.replace(/\s+/g, ' ')) : [];
@@ -1905,18 +1937,22 @@ async function moreLikeThis(level) {
       await langResolve(pool.filter(x => langOf(x) === '?'));
       fresh = pool.filter(pass);
       if (!prem) { const n = {}; fresh = fresh.filter(x => { const a = tArt(x.author); return (n[a] = (n[a] || 0) + 1) <= 4 }) }
-      { try { await lyricsRerank(fresh, t, P) } catch (e) {} try { fresh = tasteRank(fresh, P, t) } catch (e) {} }   // v25.21: the vibe ranking works for everyone, not only Premium
+      { try { if (!urgent) await lyricsRerank(fresh, t, P) } catch (e) {} try { fresh = tasteRank(fresh, P, t) } catch (e) {} }   // v25.21: the vibe ranking works for everyone, not only Premium
       fresh = aiRank(fresh.filter(x => energyOk(x, G, level)));   // again: lyrics read just now may show a song is sad
       fresh = fresh.sort((a, b) => (energyOf(b) === E) - (energyOf(a) === E));
       if (fresh.length < 8 && level < 2) { const have = new Set(fresh.map(x => x.uri || fb(x))); fresh = fresh.concat(pool.filter(x => !have.has(x.uri || fb(x)) && gateOk(x, G, 2))) }   // too few: a little wider, same language
       fresh = fresh.sort((a, b) => officialTier(b, ver) - officialTier(a, ver));
       { const off = fresh.filter(x => officialTier(x, ver) === 2); if (off.length >= 6) fresh = off }   // enough official songs: ONLY those
+      if (G.beat >= 0 || !urgent) {   // v25.21 BEAT: keep the beat close to the playing song (slow after slow, fast after fast), exact matches first
+        if (!urgent) { try { await Promise.all(fresh.slice(0, 8).map(c => genreGet(c, 4000))   /* iTunes allows ~20 searches a minute: few, cached on the phone */) } catch (e) {} }
+        if (G.beat >= 0) { const near = fresh.filter(x => beatClose(x, G.beat)); if (near.length >= 6) fresh = near; fresh = fresh.sort((a, b) => (beatOf(b) === G.beat) - (beatOf(a) === G.beat)) }
+      }
       let trend = [], hot = [];
-      if (!ver && minEra === 2 && G.lang) { try { hot = await vibeCheck((await chartSongs(G.lang, 5, keep)).filter(x => energyOk(x, G, 3)), G) } catch (e) {} }
+      if (!ver && minEra === 2 && G.lang && !urgent) { try { hot = await vibeCheck((await chartSongs(G.lang, 5, keep)).filter(x => energyOk(x, G, 3)), G) } catch (e) {} }
       try { for (const d3 of await trendJob) if (d3) trend = trend.concat(arr(d3.songs).map(nt).filter(keep)) } catch (e) {}
       await langResolve(trend.filter(x => langOf(x) === '?'));
       trend = oneEach(trend).filter(x => langOf(x) === G.lang && energyOk(x, G, 3)).sort((a, b) => officialTier(b, ver) - officialTier(a, ver));
-      trend = await vibeCheck(trend, G);   // v25.21: trending songs only when they fit the vibe
+      trend = await vibeCheck(trend, G, urgent);   // v25.21: trending songs only when they fit the vibe
       const taken = new Set(S.queue.slice(S.qi).concat(t).map(x => songBase(x.title)));
       fresh = composeMix(moodCap(fresh, seed), hot.concat(trend), G.lang ? favPick(G, taken, 2, ver).filter(x => { const e = tEra(x); return e < 0 || e >= minEra }) : [], first);
       if (fresh.length) MIX.round++;
