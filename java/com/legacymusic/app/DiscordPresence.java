@@ -269,7 +269,8 @@ public final class DiscordPresence {
         if (ART.containsKey(song) || !ART_BUSY.add(song)) return;
         final long len = pDur;
         new Thread(new Runnable() { @Override public void run() {
-            cover(title, artist, len);
+            String c = cover(title, artist, len);
+            if (ART.containsKey(title + "\u0001" + artist)) ART.put(song, c);   // Discord looks it up under the SHORT name, the search used the full title
             ART_BUSY.remove(song);
             if (ART.containsKey(song)) H.post(new Runnable() { @Override public void run() { try { push(); } catch (Throwable ignore) {} } });
         } }).start();
@@ -312,9 +313,9 @@ public final class DiscordPresence {
         }
         if (art != null && !art.isEmpty()) img = art;                  // the official square album cover, like Spotify
         else if (sq) img = kt;
-        else if (!id.isEmpty()) img = fitSquare("https://i.ytimg.com/vi/" + id + (topic ? "/hqdefault.jpg" : "/mqdefault.jpg"), topic);   // no album art: show the WHOLE picture, nothing cut
-        if (img.isEmpty() && !kt.isEmpty()) img = fitSquare(kt, false);
-        if (img.isEmpty()) { String u = absUrl(pImage); if (!u.isEmpty()) img = fitSquare(u, false); }
+        else if (!id.isEmpty()) img = fitSquare("https://i.ytimg.com/vi/" + id + (topic ? "/hqdefault.jpg" : "/mqdefault.jpg"), true);   // no album art: fill the whole square from the middle, like the app does
+        if (img.isEmpty() && !kt.isEmpty()) img = fitSquare(kt, true);
+        if (img.isEmpty()) { String u = absUrl(pImage); if (!u.isEmpty()) img = fitSquare(u, true); }
         if (!img.isEmpty()) { goodSong = song; goodImg = img; }
         else if (song.equals(goodSong) && !goodImg.isEmpty()) img = goodImg;   // never fall back to the logo once this song had a real cover
         else img = SITE + "/static/pwa/icon-512.png";
