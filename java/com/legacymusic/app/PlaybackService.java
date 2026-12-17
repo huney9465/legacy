@@ -93,6 +93,7 @@ public final class PlaybackService extends Service {
     private String artKey = "";
     private String officialFor = null;   // akey whose official album cover is showing
     private String askedCover = "";
+    private String rawTitle = "";   // the full video title: it still has the singer's name, needed to find the album cover
     private String artData = "";
     private String notifKey = "";
     private String metaKey = "";
@@ -906,6 +907,8 @@ public final class PlaybackService extends Service {
                     optDouble = 1.0d;
                 }
                 this.speed = (float) optDouble;
+                this.rawTitle = jSONObject.optString("raw", "");
+                DiscordPresence.rawTitle = this.rawTitle;
                 String optString = jSONObject.optString("akey", "");
                 if (optString.length() > 0 && !optString.equals(this.artKey)) {
                     this.artKey = optString;
@@ -1255,14 +1258,14 @@ public final class PlaybackService extends Service {
 
     /** the official square album cover for the notification and the lock screen (same lookup as Discord) */
     private void lookOfficialCover() {
-        final String t = this.title, a = this.artist, key = this.artKey;
+        final String t = this.title, a = this.artist, key = this.artKey, full = this.rawTitle.length() > 0 ? this.rawTitle : this.title;
         final long len = this.durMs;
         String ask = key + "\u0001" + t + "\u0001" + a + "\u0001" + (len > 0);
         if (t == null || t.length() == 0 || ask.equals(this.askedCover)) return;
         this.askedCover = ask;
         new Thread(new Runnable() {
             @Override public void run() {
-                final String url = DiscordPresence.cover(t, a, len);
+                final String url = DiscordPresence.cover(full, a, len);
                 final Bitmap b = url.length() == 0 ? null : square(fetch(url), 512);
                 if (b == null) return;
                 main.post(new Runnable() {
