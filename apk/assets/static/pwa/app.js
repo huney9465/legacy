@@ -1,4 +1,7 @@
-/* v25.14-fix: bug-report fixes - download token+retries+size check, interruption vs user pause, streamUrlBr defined, weak-net buffer, restart keeps playing, automatic Data saver.
+/* v25.21 AUTOPLAY FIX: English song playing -> no more Hindi / Punjabi in between. (1) the autoplay seed follows the song that really plays (tap in Up next, playlists that play on ...),
+   (2) a Punjabi / Hindi song with English words in the lyrics is no longer counted as English, (3) unknown language = language of the last songs (no generic search),
+   (4) English artists have vibe families (soft / hype / dance) so English songs follow mood, (5) far fewer trending songs (2 + 1 instead of 6 + 4), big hits come in between.
+   v25.14-fix: bug-report fixes - download token+retries+size check, interruption vs user pause, streamUrlBr defined, weak-net buffer, restart keeps playing, automatic Data saver.
    v25.13: leaving the app releases the cover pictures from memory; old saved song pieces deleted.
    v25.12: the playing song STREAMS (no whole-song copy in RAM, no big download): much less RAM and internet while a game runs.
    v25.11: next song = only one tiny 16 KB request at 5.5 s left (server warm-up), nothing else.
@@ -1327,10 +1330,10 @@ async function moreForce() {
 /* last resort so the music never stops: songs from earlier in this session again, same language */
 function recycle() {
   const cur = S.queue[S.qi]; if (!cur || albOnly()) return false;
-  const L = langOf(cur), others = S.queue.filter((x, i) => i !== S.qi);
+  let L = langOf(cur); if (L === '?') L = histLang(cur) || '?'; const others = S.queue.filter((x, i) => i !== S.qi);
   let old = S.queue.slice(0, Math.max(0, S.qi - 10)).filter(x => langOf(x) === L);
   if (!old.length) old = others.filter(x => langOf(x) === L);
-  if (!old.length) return false;
+  if (!old.length || L === '?') return false;   // v25.21: unknown language = never recycle (it could be another language)
   const add = old.slice().sort(() => Math.random() - .5).slice(0, 8);
   S.queue.push(...add); if (S.orig) S.orig.push(...add);
   return true;
@@ -1367,11 +1370,11 @@ const TL = {
 };
 const TLN = { pa: 'punjabi', hi: 'hindi', en: 'english', bh: 'bhojpuri', hr: 'haryanvi', ta: 'tamil', te: 'telugu', ml: 'malayalam', mr: 'marathi', bn: 'bengali', gu: 'gujarati', ko: 'korean', es: 'spanish' };
 const TM = {
-  sad: /\b(sad|broken|alone|lonely|judaai|judai|dard|bewafa|bewafaa|tanha|heartbreak|cry|tears|aansu|rona|yaad|miss|alvida|toota|dukh|gham|sorry|lost|hurt|pain)\b/,
-  love: /\b(love|pyaar|pyar|ishq|ishk|mohabbat|romantic|dil|sanam|saiyaan|heart|kiss|forever|valentine|wafa|ishqa|mahi|soniye|sohniye|jaan|jaanu|mera dil|tere bina|bina tere|sath|saath|hamesha|nazar|pehli|pehla)\b/,
-  party: /\b(party|dance|dj|club|bhangra|naach|nach|gabru|dhol|beat|drop|bass|groove|nightclub|desi)\b/,
-  chill: /\b(lofi|lo-fi|chill|calm|slow|acoustic|unplugged|soft|relax|sleep|mellow|study|rain|barish|midnight|raat)\b/,
-  hype: /\b(gym|workout|power|beast|hustle|attitude|swag|rap|drill|hip hop|hiphop|savage|legend|boss|gangster|bandook|mafia|rollin|rolling|king|kingdom|supreme|elevated|baller|cheques|cheque|flex|goli|thar|sher|daku|haveli|jatt|jatti|hoodie|hudi|gunman|badmash|badmashi|dhakka|raftaar|savage)\b/,
+  sad: /\b(sad|broken|alone|lonely|judaai|judai|dard|bewafa|bewafaa|tanha|heartbreak|cry|tears|aansu|rona|yaad|miss|alvida|toota|dukh|gham|sorry|lost|hurt|pain|heartbreak|goodbye|crying|without you|blue|ghost|numb|empty|memories|bleeding|apart|falling apart|breakup|cold)\b/,
+  love: /\b(love|pyaar|pyar|ishq|ishk|mohabbat|romantic|dil|sanam|saiyaan|heart|kiss|forever|valentine|wafa|ishqa|mahi|soniye|sohniye|jaan|jaanu|mera dil|tere bina|bina tere|sath|saath|hamesha|nazar|pehli|pehla|lover|darling|honey|angel|sweet|beautiful|mine|perfect|adore|crush|kisses|stay with me|marry)\b/,
+  party: /\b(party|dance|dj|club|bhangra|naach|nach|gabru|dhol|beat|drop|bass|groove|nightclub|desi|turn up|banger|rave|bounce|tonight|dancing|shake|jump|disco|summer|tropical|dancefloor|edm|house)\b/,
+  chill: /\b(lofi|lo-fi|chill|calm|slow|acoustic|unplugged|soft|relax|sleep|mellow|study|rain|barish|midnight|raat|sunset|dreams|moon|ocean|breeze|float|drift|sleepy|cozy|coffee|sunday|ballad|piano|night changes|evening)\b/,
+  hype: /\b(gym|workout|power|beast|hustle|attitude|swag|rap|drill|hip hop|hiphop|savage|legend|boss|gangster|bandook|mafia|rollin|rolling|king|kingdom|supreme|elevated|baller|cheques|cheque|flex|goli|thar|sher|daku|haveli|jatt|jatti|hoodie|hudi|gunman|badmash|badmashi|dhakka|raftaar|savage|rage|riot|trap|diss|war|fight|gang|grind|money|bands|racks|opps|drip|pull up|smoke|rich|fire|thunder|monster|warrior|beast mode|anthem)\b/,
   bhakti: /\b(bhajan|aarti|shabad|gurbani|waheguru|krishna|hanuman|shiv|mantra|chalisa|devotional|kirtan|ganesh|durga)\b/
 };
 /* v25.17 SMART AUTOPLAY 2: a title like "Elevated" or "Supreme" has no mood word, so it used to get NO mood and sank under every song with "pyaar / tere".
@@ -1381,9 +1384,13 @@ const TCL = {
   pa_urban: ['shubh', 'karan aujla', 'ap dhillon', 'sidhu moose wala', 'sidhu moosewala', 'gurinder gill', 'sunny malton', 'jassa dhillon', 'gur sidhu', 'navaan sandhu', 'intense', 'bohemia', 'cheema y', 'gminxr', 'talwiinder', 'imran khan', 'tegi pannu', 'harnoor', 'jazzy b', 'arjan dhillon', 'mxrci', 'diljit dosanjh', 'hustinder', 'gulab sidhu', 'baaghi', 'jerry', 'inder chahal'],
   pa_soft: ['satinder sartaaj', 'amrinder gill', 'prabh gill', 'jass manak', 'kaka', 'nirvair pannu', 'sajjan adeeb', 'mannat noor', 'ammy virk', 'gurnam bhullar', 'sharry mann', 'babbu maan', 'jordan sandhu', 'ranjit bawa', 'maninder buttar', 'afsana khan', 'nimrat khaira', 'gurnazar', 'rajvir jawanda', 'ninja'],
   hi_love: ['arijit singh', 'jubin nautiyal', 'atif aslam', 'darshan raval', 'armaan malik', 'b praak', 'mohit chauhan', 'shreya ghoshal', 'sonu nigam', 'tulsi kumar', 'palak muchhal', 'papon', 'vishal mishra', 'raghav chaitanya', 'stebin ben'],
-  hi_hype: ['badshah', 'yo yo honey singh', 'honey singh', 'emiway bantai', 'divine', 'raftaar', 'mc stan', 'krsna', 'seedhe maut', 'king', 'fotty seven', 'ikka', 'hard kaur']
+  hi_hype: ['badshah', 'yo yo honey singh', 'honey singh', 'emiway bantai', 'divine', 'raftaar', 'mc stan', 'krsna', 'seedhe maut', 'king', 'fotty seven', 'ikka', 'hard kaur'],
+  /* v25.21: English artists get a vibe family too (before, English songs had no mood at all, so the autoplay picked them at random) */
+  en_soft: ['adele', 'lewis capaldi', 'sam smith', 'james arthur', 'billie eilish', 'lana del rey', 'ed sheeran', 'shawn mendes', 'charlie puth', 'john legend', 'lauv', 'conan gray', 'olivia rodrigo', 'sia', 'passenger', 'joji', 'daniel caesar', 'giveon', 'khalid', 'the neighbourhood', 'george ezra', 'dean lewis', 'benson boone', 'sabrina carpenter', 'taylor swift', 'harry styles', 'ruth b', 'alec benjamin', 'tate mcrae'],
+  en_hype: ['eminem', '50 cent', 'travis scott', 'kendrick lamar', '21 savage', 'future', 'lil baby', 'lil uzi vert', 'dmx', 'jay z', 'dr dre', 'snoop dogg', 'nf', 'metro boomin', 'juice wrld', 'xxxtentacion', 'central cee', 'stormzy', 'dave', 'linkin park', 'skillet', 'rage against the machine', 'ac dc', 'metallica', 'pop smoke', 'dababy', 'ice spice', 'cardi b', 'nicki minaj', 'tyga', 'migos', 'lil wayne'],
+  en_dance: ['calvin harris', 'david guetta', 'martin garrix', 'avicii', 'marshmello', 'alan walker', 'the chainsmokers', 'kygo', 'tiesto', 'zedd', 'swedish house mafia', 'afrojack', 'dua lipa', 'pitbull', 'jason derulo', 'lmfao', 'flo rida', 'black eyed peas', 'major lazer', 'dj snake', 'ofenbach', 'robin schulz', 'clean bandit', 'sigala', 'galantis']
 };
-const TCL_VIBE = { pa_urban: { hype: 1 }, pa_soft: { love: 1 }, hi_love: { love: 1 }, hi_hype: { hype: 1 } };
+const TCL_VIBE = { pa_urban: { hype: 1 }, pa_soft: { love: 1 }, hi_love: { love: 1 }, hi_hype: { hype: 1 }, en_soft: { love: 1 }, en_hype: { hype: 1 }, en_dance: { party: 1 } };
 const tClusterOf = a => { for (const k in TCL) if (TCL[k].includes(a)) return k; return '' };
 let _vibe = null;
 const vibeGet = () => _vibe || (_vibe = jget('lm-vibe', {}) || {});
@@ -1398,13 +1405,23 @@ function vibeLearn(t) { try { const a = tArt(t.author); if (a) vibeSave(vibeAdd(
 /* language of a song: script / words of the title first, else what we know about the artist (lists + learned) */
 let _alang = null;
 const alGet = () => _alang || (_alang = jget('lm-alang', {}) || {});
-function langOf(x) {
-  const H = slGet()[lyKey(x)]; if (H) return H;   // the words of the song itself are the strongest proof
-  const L = tLang(x); if (L !== '?') return L;
-  const a = tArt(x.author), c = tClusterOf(a); if (c) return c.slice(0, 2);
+/* what we know about the ARTIST's language (lists + learned); '?' = not known */
+function artLang(a) {
+  const c = tClusterOf(a); if (c) return c.slice(0, 2);
   const e = alGet()[a]; if (!e) return '?';
   const ks = Object.keys(e).sort((u, v) => e[v] - e[u]), tot = ks.reduce((n, k) => n + e[k], 0);
   return e[ks[0]] >= 2 && e[ks[0]] >= tot * .7 ? ks[0] : '?';
+}
+function langOf(x) {
+  const H = slGet()[lyKey(x)], L = tLang(x), a = tArt(x.author);
+  if (H) {
+    /* v25.21 FIX: a Punjabi / Hindi song with English words in the hook (Shubh, AP Dhillon, Karan Aujla, Badshah ...) was read as ENGLISH from its lyrics,
+       so it came in the middle of English songs. When the title / artist clearly says Punjabi / Hindi / another language, that wins over an 'en' guess from the lyrics. */
+    if (H === 'en') { if (L !== '?' && L !== 'en') return L; const A = artLang(a); if (A !== '?' && A !== 'en') return A }
+    return H;   // otherwise the words of the song itself are the strongest proof
+  }
+  if (L !== '?') return L;
+  return artLang(a);
 }
 function langLearn(list) {
   try {
@@ -1503,8 +1520,8 @@ function tMoodGrp(mv) {
   if (d && !c && !lo) return 'devo'; if (c && !lo && !d) return 'calm'; if (lo && !c && !d) return 'loud'; return '';
 }
 /* v25.19 ENERGY: 0 = sad / soft, 2 = action, 1 = medium, -1 = no evidence. Autoplay follows the energy of the song the person chose. */
-const E_SOFT = /\b(sad|broken|breakup|heartbreak|heart broken|alone|lonely|judaai|judai|dard|bewafa|bewafaa|tanha|cry|crying|tears|aansu|rona|rondi|alvida|yaadein|emotional|lofi|lo-fi|slowed|reverb|unplugged|lullaby)\b|दर्द|जुदाई|बेवफा|ਦਰਦ|ਜੁਦਾਈ|ਬੇਵਫ਼ਾ/;
-const E_LOUD = /\b(action|gym|workout|attitude|gangster|gangsta|mafia|bandook|goli|badmash|badmashi|dushman|rap|drill|trap|hip hop|hiphop|bass boosted|high energy|party|bhangra|dhol|dj|club|power|beast|fight|war)\b|गैंग|ਗੈਂਗ|ਬੰਦੂਕ|भांगड़ा|ਭੰਗੜਾ/;
+const E_SOFT = /\b(sad|broken|breakup|heartbreak|heart broken|alone|lonely|judaai|judai|dard|bewafa|bewafaa|tanha|cry|crying|tears|aansu|rona|rondi|alvida|yaadein|emotional|lofi|lo-fi|slowed|reverb|unplugged|lullaby|acoustic|piano|ballad|heartbreak|goodbye|lonely|without you|miss you|missing you|blue|ghost|numb|empty|memories|falling apart|breakup|stay|slow)\b|दर्द|जुदाई|बेवफा|ਦਰਦ|ਜੁਦਾਈ|ਬੇਵਫ਼ਾ/;
+const E_LOUD = /\b(action|gym|workout|attitude|gangster|gangsta|mafia|bandook|goli|badmash|badmashi|dushman|rap|drill|trap|hip hop|hiphop|bass boosted|high energy|party|bhangra|dhol|dj|club|power|beast|fight|war|banger|turn up|rave|riot|rage|anthem|thunder|monster|warrior|pull up|bounce|edm|hardstyle|dancefloor|workout|savage|fire)\b|गैंग|ਗੈਂਗ|ਬੰਦੂਕ|भांगड़ा|ਭੰਗੜਾ/;
 function energyOf(x) {
   const l = (String(x.title || '') + ' ' + String(x.author || '')).toLowerCase();
   if (E_SOFT.test(l)) return 0; if (E_LOUD.test(l)) return 2;
@@ -1582,6 +1599,15 @@ const LYS = {
   bhakti: ['वाहेगुरु', 'सतनाम', 'कृष्ण', 'शिव', 'भोले', 'माता', 'दुर्गा', 'गणेश', 'हनुमान', 'आरती', 'प्रभु', 'भगवान', 'ਵਾਹਿਗੁਰੂ', 'ਸਤਿਨਾਮ', 'ਸ਼ਿਵ', 'ਮਾਤਾ', 'ਆਰਤੀ', 'ਅਰਦਾਸ', 'ਨਾਨਕ']
 };
 const lyNorm = x => String(x || '').toLowerCase().normalize('NFD').replace(/[\u093C\u0A3C]/g, '');   // nukta variants of the same letter look the same
+/* v25.21: more English words, so English songs (no Hindi / Punjabi words in the lyrics) also get a clear mood */
+const LYE = {
+  love: 'lover|darling|honey|kiss|kisses|touch|hold me|forever|mine|beautiful|angel|sweet|adore|falling for you|fall for you|be mine|with you|stay with me|only you|marry|romance|crush',
+  sad: 'goodbye|tears|crying|lonely|broken|hurt|hurting|pain|missing|miss you|without you|empty|lost|memories|heartbreak|heartbroken|ghost|scars|numb|cold|bleeding|apart|alone|never coming back|let go|letting go|fade|fading',
+  hype: 'bands|racks|opps|drip|pull up|ride|smoke|rich|money|grind|fight|trap|gang|war|savage|rage|riot|bang|drill|diss|shooters|bodies|dope|fire|thunder|monster|warrior|champion|winner|unstoppable|top of the world',
+  party: 'dance|dancing|party|club|floor|drink|drinks|shots|bottle|tonight|dj|bass|move your body|body|shake|jump|turn up|lit|wild|rave|summer|disco|rhythm|beat drop|all night',
+  chill: 'dreaming|sleep|moon|stars|rain|ocean|calm|slow|peace|sunset|breeze|float|drift|waves|quiet|soft|gentle|lazy|sunday|coffee|cozy|midnight|evening|easy|relax'
+};
+for (const k in LYE) LYL[k] += '|' + LYE[k];
 const LYR = {}, LYSW = {};
 for (const k in LYL) { LYR[k] = new RegExp(String.raw`\b(${LYL[k]})\b`, 'g'); LYSW[k] = LYS[k].map(lyNorm) }
 /* lyrics text -> share of every mood (love, sad, hype = anger / action, party, chill, bhakti); null = not enough clear words to tell */
@@ -1623,7 +1649,7 @@ async function lyMoodGet(t, ms) {
   }
   return Promise.race([pr, new Promise(r => setTimeout(() => r(null), ms || 7000))]);
 }
-function lyMoodWarm(t) { try { if (t && isPrem() && navigator.onLine && !LYM.has(lyKey(t))) lyMoodGet(t, 15000) } catch (e) {} }
+function lyMoodWarm(t) { try { if (t && navigator.onLine && !LYM.has(lyKey(t))) lyMoodGet(t, 15000) } catch (e) {} }
 /* the best next-song candidates: read their lyrics too (a few at the same time), so they can be compared with the playing song */
 async function lyricsRerank(fresh, t, P) {
   if (!P.lv || !fresh.length || !navigator.onLine) return;
@@ -1764,7 +1790,7 @@ function moodCap(list, seed) {
 function composeMix(similar, trend, favs, first) {
   const key = x => songBase(x.title), seen = new Set();
   const uniq = l => l.filter(x => { const k = key(x); if (seen.has(k)) return false; seen.add(k); return true });
-  const fv = uniq(favs), head = uniq(trend).slice(0, first ? 6 : 4), rest = uniq(similar).slice(0, 14 - head.length - fv.length);
+  const fv = uniq(favs), head = uniq(trend).slice(0, first ? 2 : 1), rest = uniq(similar).slice(0, 14 - head.length - fv.length);
   const out = first ? head.concat(rest) : rest.slice();
   if (!first) head.forEach((x, i) => out.splice(Math.min(out.length, 3 + i * 5), 0, x));
   fv.forEach((x, i) => out.splice(Math.min(out.length, 4 + i * 6), 0, x));
@@ -1795,6 +1821,29 @@ async function chartSongs(lang, want, keep) {
   const out = got.filter(Boolean).slice(0, want); out.forEach(x => langPut(x, lang));
   return out;
 }
+/* language of the songs played just before this one (newest first); '' = nothing known */
+function histLang(t) {
+  try {
+    const c = {}, h = S.queue.slice(Math.max(0, S.qi - 6), S.qi + 1).reverse().concat(HB.slice(-4));
+    h.forEach((x, i) => { const L = langOf(x); if (L && L !== '?') c[L] = (c[L] || 0) + Math.pow(.8, i) });
+    const k = Object.keys(c).sort((a, b) => c[b] - c[a]); return k.length && c[k[0]] >= 1.2 ? k[0] : '';
+  } catch (e) { return '' }
+}
+/* v25.21 VIBE CHECK: a trending / chart song is only taken when its vibe fits the song that plays (sad with sad, action with action, devotional with devotional).
+   Its lyrics are read first (a few at the same time); a song whose mood is unknown is NOT taken for a sad / action seed. */
+function vibeFit(x, G) {
+  const e = energyOf(x), g = tMoodGrp(tMoodL(x));
+  if (G.grp === 'devo') return g === 'devo';
+  if (g === 'devo') return false;
+  if (G.energy === 2) return e === 2 || (g === 'loud' && e !== 0);
+  if (G.energy === 0) return e === 0 || (g === 'calm' && e !== 2);
+  return e !== 0;   // medium: anything but a sad song
+}
+async function vibeCheck(list, G) {
+  const top = list.slice(0, 10);
+  try { await Promise.all(top.map(c => lyMoodGet(c, 6000))) } catch (e) {}
+  return top.filter(x => vibeFit(x, G));
+}
 let MIX = { seed: -1, round: 0 };
 async function moreLikeThis(level) {
   level = +level || 0; const wide = level >= 2;   // v25.16: level 0-1 strict gate, 2 = language only, 3 = anything (last resort)
@@ -1809,7 +1858,17 @@ async function moreLikeThis(level) {
     const seen = new Set(S.queue.map(x => x.uri || fb(x)));
     const seenTitles = new Set(S.queue.map(x => x.title || '').concat(jget('lm-hist', []).map(h => h.t || '')).concat([t.title || '']));
     const ids = [...new Set(S.queue.map(x => ytId(x)).filter(Boolean).concat([...PLAYED.u].filter(x => /^[\w-]{11}$/.test(x))))].slice(-60).join(',');
-    const ver = verOf(seedGet(t)), era0 = tEra(seedGet(t)), minEra = era0 < 0 ? 2 : era0;   // a new (or unmarked) song is never followed by old ones
+    /* v25.21 FIX (English song playing, Hindi / Punjabi comes): the SEED is the song the person tapped. Songs started any other way (a tap in 'Up next', a playlist
+       that plays on, the notification, a restored song ...) never changed it, so the autoplay kept following an OLD seed in another language. Now, when the song that is
+       playing has a different (known) language than the seed, the playing song becomes the seed. */
+    let seed = seedGet(t);
+    try {
+      if (seed && (seed.title !== t.title || seed.author !== t.author)) {
+        const lt = await langGet(t, 5000), ls = await langGet(seed, 4000);
+        if (lt !== '?' && ls !== '?' && lt !== ls) { seedSet(t); seed = seedGet(t) }
+      }
+    } catch (e) {}
+    const ver = verOf(seed), era0 = tEra(seed), minEra = era0 < 0 ? 2 : era0;   // a new (or unmarked) song is never followed by old ones
     const keep = x => {
       { const e = tEra(x); if (e >= 0 && e < minEra) return false }
       if (seen.has(x.uri || fb(x))) return false;
@@ -1820,9 +1879,9 @@ async function moreLikeThis(level) {
       return true;
     };
     let fresh = [];
-    if (isPrem() && S.queue.length - S.qi > 1) { try { await lyMoodGet(t, 6000); await lyMoodGet(seedGet(t), 3000) } catch (e) {} }   // v25.18: read the lyrics of the playing song first (only when songs are still queued, so the music never waits)
-    const seed = seedGet(t), seedLang = await langGet(seed, 7000), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
-    { const L = seedLang, g = tMoodGrp(tMoodL(seed)); G.lang = L !== '?' ? L : ''; P.lang = G.lang ? { [G.lang]: 1 } : {}; P.lt = 1; P.topLang = G.lang; if (g) G.grp = g; G.arts = new Set([tArt(seed.author)]) }   // language + mood follow the SEED song
+    if (S.queue.length - S.qi > 1) { try { await lyMoodGet(t, 6000); await lyMoodGet(seedGet(t), 3000) } catch (e) {} }   // v25.18: read the lyrics of the playing song first (only when songs are still queued, so the music never waits)
+    const seedLang = await langGet(seed, 7000), P = tasteBuild(t), G = gateProfile(t, P); P.era = G.era;
+    { const L = seedLang, g = tMoodGrp(tMoodL(seed)); G.lang = L !== '?' ? L : histLang(t); /* v25.21: language still unknown -> language of the songs played just before */ P.lang = G.lang ? { [G.lang]: 1 } : {}; P.lt = 1; P.topLang = G.lang; if (g) G.grp = g; G.arts = new Set([tArt(seed.author)]) }   // language + mood follow the SEED song
     const E = G.energy = seedEnergy(seed); if (G.grp !== 'devo') G.grp = E === 0 ? 'calm' : E === 2 ? 'loud' : '';
     for (const k of (E === 2 ? ['sad', 'chill', 'love'] : E === 0 ? ['party', 'hype'] : ['sad', 'chill'])) delete P.mood[k];   // ranking follows the seed, no more mixing in the opposite mood
     const pass = x => gateOk(x, G, level);
@@ -1833,9 +1892,9 @@ async function moreLikeThis(level) {
       const own = [seed.author ? `${seed.author} songs` : '', seed.author ? `${ln} songs like ${seed.author}`.trim() : ''];
       if (MIX.seed !== seedNo()) MIX = { seed: seedNo(), round: 0 };
       const first = MIX.round === 0, yr = new Date().getFullYear(), a = seed.author || '';
-      const more = [a && `${a} hits official`, `${ln} new songs ${yr}`, `songs like ${seed.title || ''}`, `${ln} superhit songs`, a && `${a} latest songs`, `best ${ln} songs ${yr - 1}`, `${ln} popular artists songs`].filter(Boolean);
+      const more = [a && `${a} hits official`, ln && `${ln} new songs ${yr}`, `songs like ${seed.title || ''}`, ln && `${ln} superhit songs`, a && `${a} latest songs`, ln && `best ${ln} songs ${yr - 1}`, ln && `${ln} all time biggest hits`, ln && `${ln} popular artists songs`].filter(Boolean);   // v25.21: no language = no generic search (it returned Indian songs); + 'biggest hits' for the big songs in between
       const at = (MIX.round * 3) % more.length, turn = more.slice(at).concat(more.slice(0, at));   // every round asks different questions, so the list never runs dry
-      const qs = [...new Set((first ? own : []).concat(turn.slice(0, 3), eq, tasteQueries(G, P, t, true), own).map(q => String(q || '').trim()).filter(q => q && (E === 0 || !/\b(sad|lofi|chill)\b/.test(q))).map(q => ver ? `${q} ${ver}` : q))].slice(0, 8);
+      const qs = [...new Set((first ? own : []).concat(turn.slice(0, 3), ln ? eq : [], tasteQueries(G, P, t, true), own).map(q => String(q || '').trim()).filter(q => q && (ln || (a && q.toLowerCase().includes(a.toLowerCase())) || /songs like/.test(q)) && (E === 0 || !/\b(sad|lofi|chill)\b/.test(q))).map(q => ver ? `${q} ${ver}` : q))].slice(0, 8);
       const tq = ln ? [`${ln} trending ${ver} songs ${yr}`, `most popular ${ln} ${ver} songs official`].map(q => q.replace(/\s+/g, ' ')) : [];
       const trendJob = Promise.all(tq.map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
       const rs = await Promise.all(qs.map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
@@ -1846,17 +1905,18 @@ async function moreLikeThis(level) {
       await langResolve(pool.filter(x => langOf(x) === '?'));
       fresh = pool.filter(pass);
       if (!prem) { const n = {}; fresh = fresh.filter(x => { const a = tArt(x.author); return (n[a] = (n[a] || 0) + 1) <= 4 }) }
-      if (prem) { try { await lyricsRerank(fresh, t, P) } catch (e) {} try { fresh = tasteRank(fresh, P, t) } catch (e) {} }
+      { try { await lyricsRerank(fresh, t, P) } catch (e) {} try { fresh = tasteRank(fresh, P, t) } catch (e) {} }   // v25.21: the vibe ranking works for everyone, not only Premium
       fresh = aiRank(fresh.filter(x => energyOk(x, G, level)));   // again: lyrics read just now may show a song is sad
       fresh = fresh.sort((a, b) => (energyOf(b) === E) - (energyOf(a) === E));
       if (fresh.length < 8 && level < 2) { const have = new Set(fresh.map(x => x.uri || fb(x))); fresh = fresh.concat(pool.filter(x => !have.has(x.uri || fb(x)) && gateOk(x, G, 2))) }   // too few: a little wider, same language
       fresh = fresh.sort((a, b) => officialTier(b, ver) - officialTier(a, ver));
       { const off = fresh.filter(x => officialTier(x, ver) === 2); if (off.length >= 6) fresh = off }   // enough official songs: ONLY those
       let trend = [], hot = [];
-      if (!ver && minEra === 2 && G.lang) { try { hot = (await chartSongs(G.lang, first ? 6 : 4, keep)).filter(x => energyOk(x, G, 3)) } catch (e) {} }
+      if (!ver && minEra === 2 && G.lang) { try { hot = await vibeCheck((await chartSongs(G.lang, 5, keep)).filter(x => energyOk(x, G, 3)), G) } catch (e) {} }
       try { for (const d3 of await trendJob) if (d3) trend = trend.concat(arr(d3.songs).map(nt).filter(keep)) } catch (e) {}
       await langResolve(trend.filter(x => langOf(x) === '?'));
       trend = oneEach(trend).filter(x => langOf(x) === G.lang && energyOk(x, G, 3)).sort((a, b) => officialTier(b, ver) - officialTier(a, ver));
+      trend = await vibeCheck(trend, G);   // v25.21: trending songs only when they fit the vibe
       const taken = new Set(S.queue.slice(S.qi).concat(t).map(x => songBase(x.title)));
       fresh = composeMix(moodCap(fresh, seed), hot.concat(trend), G.lang ? favPick(G, taken, 2, ver).filter(x => { const e = tEra(x); return e < 0 || e >= minEra }) : [], first);
       if (fresh.length) MIX.round++;
@@ -4313,7 +4373,7 @@ document.addEventListener('click', async e => {
   else if (a === 'open-np') openNP();
   else if (a === 'close-np') closeNP();
   else if (a === 'queue') { const qe = $('#np-queue'); qe.hidden = !qe.hidden; if (!qe.hidden) queueList() }
-  else if (a === 'jump') { if (mode() === 'phone') { S.qi = i; startPhone(false) } else ctl(`queue/${i}/play`) }
+  else if (a === 'jump') { if (mode() === 'phone') { S.qi = i; try { seedSet(S.queue[i]) } catch (e) {} startPhone(false) } else ctl(`queue/${i}/play`) }
   else if (a === 'close-sheet') closeSheet();
   else if (a === 'get-premium') getPremium();
   else if (a === 'play-mix') { const m = arr(S.sync && S.sync.mix).map(nt).sort(() => Math.random() - .5); if (m.length) { ev('mix', { extra: m.length + ' songs' }); playFrom(m, 0, true, false) } }
@@ -4686,7 +4746,7 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
   if (NAT) { const ex = $('.np-ex'); if (ex) ex.insertAdjacentHTML('afterbegin', '<button class="ib" data-a="speed" id="np-speed" aria-label="Playback speed">1x</button>'); applySpeed() }
   await Promise.race([syncDown(), new Promise(r => setTimeout(r, 2500))]);
   route(); poll(); const rl0 = restoreLast(); window.__lmReady = true;
-  if (window.__lmPend) { const p0 = window.__lmPend; window.__lmPend = null; Promise.resolve(rl0).catch(() => {}).then(() => lmListenPlay(p0[0], p0[1], p0[2])) }
+  if (window.__lmPend) { const p0 = window.__lmPend; window.__lmPend = null; Promise.resolve(rl0).catch(() => {}).then(() => lmListenPlay(p0[0], p0[1], p0[2], p0[3])) }
   else try { lmListenBoot() } catch (e) {}   // v25.15: a song remembered by the Discord 'Play on Legacy Music' button starts by itself
   /* v23.8-fix5: measure the real internet speed (Mbps) a few seconds after the app is up, then at
      most every 15 min, and again whenever the connection changes. The result picks the audio quality. */
@@ -4711,14 +4771,22 @@ setTimeout(() => { try { if (!view.innerHTML.trim()) view.innerHTML = '<div clas
 function lmListenTrack(id, t, a) {
   return nt({ title: t || '', author: a || '', uri: 'https://www.youtube.com/watch?v=' + id, identifier: id, thumbnail: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg', duration: 0 });
 }
-function lmListenPlay(id, t, a) {
+function lmListenPlay(id, t, a, alb) {
   if (!/^[\w-]{11}$/.test(id || '')) return false;
-  if (!window.__lmReady) { window.__lmPend = [id, t, a]; return true }   // v25.16: link opened while the app was still starting (cold start from a Discord / website link): play it as soon as the app is up
+  if (!window.__lmReady) { window.__lmPend = [id, t, a, alb]; return true }   // v25.16: link opened while the app was still starting (cold start from a Discord / website link): play it as soon as the app is up
   if (mode() !== 'phone') { toast('Turn on phone playback to play this song here'); return false }
   const tr = lmListenTrack(id, t, a);
   S.queue = [tr]; S.qi = 0; S.orig = null; S.shuf = false; ALB_Q = null; ALB_NEXT = false;
   startPhone(true);
+  if (alb) lmListenAlbum(tr);   // v25.21: Discord 'Album' button: the song plays and its album opens
   return true;
+}
+async function lmListenAlbum(tr) {
+  try {
+    const nm = tr.author, r = await ituSong(nm + ' ' + (tr.title || '').replace(/\(.*?\)|\[.*?\]|\|.*$/g, '').trim());
+    const h = r.find(x => sameArtist(x.artist, nm) && x.album && x.album.id) || r.find(x => x.album && x.album.id);
+    if (h) location.hash = '#album/' + h.album.id; else toast('Album not found for this song');
+  } catch (e) {}
 }
 async function lmListenBoot() {
   if (S.offline) return;
@@ -4730,7 +4798,7 @@ function lmListenHash() {
   const m = /^#listen\/([\w-]{11})(?:\?(.*))?$/.exec(location.hash || ''); if (!m) return;
   const q = new URLSearchParams(m[2] || '');
   history.replaceState(null, '', location.pathname + location.search + '#home');
-  lmListenPlay(m[1], q.get('t') || '', q.get('a') || '');
+  lmListenPlay(m[1], q.get('t') || '', q.get('a') || '', q.get('alb') === '1');
   route();
 }
 addEventListener('hashchange', lmListenHash);
@@ -4746,7 +4814,7 @@ setInterval(() => {
     window.dispatchEvent(new CustomEvent('lm-now', { detail: t ? { id: ytId(t) || t.identifier || '', title: t.title, author: t.author, thumb: t.thumbnail || '', dur: Math.round((au.duration > 0 && isFinite(au.duration) ? au.duration : t.duration / 1000 || 0) * 1000), pos: Math.round((au.currentTime || 0) * 1000), playing: !!S.playing } : null }));
   } catch (e) {}
 }, 2000);
-window.lmListen = (id, t, a) => lmListenPlay(id, t, a);     // the Android / Windows shell can call this directly when it gets a legacymusic://listen link
+window.lmListen = (id, t, a, alb) => lmListenPlay(id, t, a, alb === '1' || alb === true);     // the Android / Windows shell can call this directly when it gets a legacymusic://listen link
 
 /* v25.13: when you leave the app (game, home screen) the big cover pictures are released from the phone's memory after 2 s and put back when you return;
    the old saved song pieces (not used any more since v25.10) are deleted once. Less memory and disk work next to a game. */
