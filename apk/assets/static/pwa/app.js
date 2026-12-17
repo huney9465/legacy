@@ -297,7 +297,20 @@ const fmtViews = n => {
 };
 /* release year of a song (0 = unknown): a year field from the server, else a (19xx)/(20xx) written in the title */
 const songYear = x => { const y = parseInt(x.year || x.release_year || (String(x.release_date || '').slice(0, 4)), 10); if (y > 1900 && y < 2100) return y; const m = /[(\[]((?:19|20)\d\d)[)\]]/.exec(x.title || ''); return m ? +m[1] : 0 };
-const nt = x => ({ title: x.title || '', author: x.author || '', uri: x.uri || '', identifier: x.identifier || x.youtube_id || '', thumbnail: x.thumbnail || '', duration: x.duration || 0, id: x.id, yr: songYear(x) });
+/* clean song name: "Gur Sidhu - Coach (Official 4K Video) | New Punjabi Song" -> "Coach". Versions like (Remix) / (Slowed) stay. */
+function cleanName(title, author) {
+  const plain = v => String(v || '').toLowerCase().replace(/\s*-\s*topic$|vevo$|official$/g, '').replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+  const a = plain(author), isA = v => a.length > 2 && plain(v) === a;
+  let s = String(title || '').replace(/[(\[{]([^)\]}]*)[)\]}]/g, (m, x) => /official|video|audio|lyric|visuali[sz]er|\b4k\b|\bhd\b|full song|teaser|promo/i.test(x) && !/remix|slowed|reverb|lo-?fi|cover|live|acoustic|unplugged|sped|mashup/i.test(x) ? ' ' : m);
+  const parts = s.split(/\s*[|｜]\s*|\s\/\/\s/).filter(x => x.trim());
+  s = parts.find(x => !isA(x)) || parts[0] || '';
+  s = s.replace(/\b(official\s+(music\s+|lyric(al)?\s+)?(video|audio|song)|official\b\s*$|full\s+(video|audio|song)(\s+song)?|(lyric(al)?|music|4k|hd)\s+video|(new|latest)\s+(punjabi|hindi|english|haryanvi)\s+songs?(\s+20\d\d)?)\b/gi, ' ').replace(/\b(4k|hd)\s*$/i, '');
+  const d = s.split(/\s+[-–—]\s+/).filter(x => x.trim());
+  if (d.length > 1) { if (isA(d[0])) d.shift(); else if (isA(d[d.length - 1])) d.pop(); s = d.join(' - ') }
+  s = s.replace(/\s+/g, ' ').replace(/^[\s\-–—:|]+|[\s\-–—:|]+$/g, '');
+  return s || String(title || '');
+}
+const nt = x => ({ raw: x.raw || x.title || '', title: cleanName(x.raw || x.title, x.author), author: x.author || '', uri: x.uri || '', identifier: x.identifier || x.youtube_id || '', thumbnail: x.thumbnail || '', duration: x.duration || 0, id: x.id, yr: songYear(x) });
 const ytId = t => { if (/^[\w-]{11}$/.test(t.identifier) && /youtu/.test(t.uri)) return t.identifier; const m = /(?:youtube\.com\/(?:watch\?[^#]*v=|shorts\/)|youtu\.be\/)([\w-]{11})/.exec(t.uri || ''); return m ? m[1] : '' };
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const mode = () => S.cfg.phone_playback === false ? 'discord' : 'phone';
@@ -1245,7 +1258,7 @@ function isFakeSong(t, ctx, loose) {
   if (FAKE_KWORDS.some(k => ctxLower.includes(k))) return false;
   // v24 (search only): "arijit singh cover", "kesariya slowed", "dj remix" -> the word the person typed is never held against the result
   if (loose && ctxLower && FAKE_KWORDS.some(k => { const w = k.replace(/[()+\u00a0]/g, ' ').trim().split(/\s+/)[0]; return w.length > 2 && new RegExp('\\b' + w + '\\b').test(ctxLower) })) return false;
-  const title = (t.title || '').toLowerCase();
+  const title = (t.raw || t.title || '').toLowerCase();
   return FAKE_KWORDS.some(k => title.includes(k));
 }
 // v23: one key per SONG (not per upload): "See You Again", "See You Again (Official Video)", "See You Again - Lyrics", a cover of it ... all share it
@@ -1309,12 +1322,23 @@ async function moreForce() {
     if (await moreLikeThis(n)) return true;   // v25.16: n = 0,1 strict -> 2 language only -> 3 anything
     await sleepMs(500);
   }
-  return false;
+  return recycle();
+}
+/* last resort so the music never stops: songs from earlier in this session again, same language */
+function recycle() {
+  const cur = S.queue[S.qi]; if (!cur || albOnly()) return false;
+  const L = langOf(cur), others = S.queue.filter((x, i) => i !== S.qi);
+  let old = S.queue.slice(0, Math.max(0, S.qi - 10)).filter(x => langOf(x) === L);
+  if (!old.length) old = others.filter(x => langOf(x) === L);
+  if (!old.length) return false;
+  const add = old.slice().sort(() => Math.random() - .5).slice(0, 8);
+  S.queue.push(...add); if (S.orig) S.orig.push(...add);
+  return true;
 }
 /* ───────── v24.3 AUTO PLAYLISTS: Legacy Cloud makes the public "Top ..." playlists by itself (server: auto_playlists.py) ───────── */
 function apCount(t, my) {   // a song that really played for 30 s counts as one listen
   lyMoodWarm(t);   // v25.18: read its lyrics now, so the autoplay already knows its mood
-  setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; try { vibeLearn(t) } catch (e) {} aiLearn(t, true); const v = ytId(t); if (!v) return;
+  setTimeout(() => { try { if (my !== PT || !S.cur || au.paused) return; try { vibeLearn(t) } catch (e) {} aiLearn(t, true); favAdd(t); const v = ytId(t); if (!v) return;
     api('/api/app/played', { method: 'POST', body: { v, title: t.title || '', author: t.author || '', thumbnail: t.thumbnail || '', duration: t.duration || 0, lang: (() => { try { const L_ = langOf(t); return L_ && L_ !== '?' ? L_ : '' } catch (e) { return '' } })() } }).catch(() => {}) } catch (e) {} }, 30000);   // v25.20: lang = language of the song (pa/hi/en/...), so the server can build Top <language> songs
 }
 const apCards = (list, country) => `<h2>Made for you <small>Top songs${country ? ' in ' + esc(country) : ''}</small></h2><div class="cards">${list.map(p => `<button class="card" data-a="open-ap" data-id="${esc(p.id)}"><span class="cv" style="${bgi(p.cover)}"><b><svg viewBox="0 0 24 24">${PLAY}</svg></b></span><span class="t">${esc(p.name)}${p.hidden ? ' (hidden)' : ''}</span><span class="s">${p.count} songs</span></button>`).join('')}</div>`;
@@ -1423,7 +1447,8 @@ async function langGet(t, ms) {
 }
 const langResolve = list => Promise.all(list.slice(0, 24).map(x => langGet(x, 5000)));
 /* the SEED = the last song the person picked themselves; autoplay stays close to it instead of drifting song by song */
-const seedSet = t => { try { if (t) store.set('lm-seed', JSON.stringify({ title: t.title, author: t.author })) } catch (e) {} };
+const seedNo = () => +jget('lm-seedno', 0) || 0;   // counts how often the person picked a new song
+const seedSet = t => { try { if (!t) return; store.set('lm-seedno', JSON.stringify(seedNo() + 1)); store.set('lm-seed', JSON.stringify({ title: t.title, raw: t.raw, author: t.author })) } catch (e) {} };
 const seedGet = t => { const x = jget('lm-seed', null); return x && x.title ? x : t };
 function artObserve(list) { langLearn(list); try { let V = vibeGet(); for (const x of list) { const a = tArt(x.author); if (a) V = vibeAdd(a, tMoodTitle(x), 1) } vibeSave(V) } catch (e) {} }
 let _peers = null;
@@ -1446,7 +1471,7 @@ function peerScore(a, P) {
 const TMX = { love: /(प्यार|इश्क|मोहब्बत|दिल|सनम|ਪਿਆਰ|ਇਸ਼ਕ|ਦਿਲ|ਸੱਜਣ)/, sad: /(दर्द|जुदाई|बेवफा|ਦਰਦ|ਜੁਦਾਈ|ਬੇਵਫ਼ਾ)/, party: /(नाच|ਨੱਚ|ਭੰਗੜਾ|भांगड़ा)/, hype: /(गैंग|ਗੈਂਗ|ਜੱਟ|जट्ट|ਬੰਦੂਕ)/, bhakti: /(भजन|आरती|शबद|ਸ਼ਬਦ|ਵਾਹਿਗੁਰੂ|ਗੁਰਬਾਣੀ)/ };
 const tArt = a => String(a || '').toLowerCase().replace(/\s*-\s*topic$/, '').replace(/vevo$/, '').replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim();
 function tLang(t) {
-  const s = String(t.title || '') + ' ' + String(t.author || ''), l = s.toLowerCase();
+  const s = String(t.raw || t.title || '') + ' ' + String(t.author || ''), l = s.toLowerCase();
   if (/[\u0A00-\u0A7F]/.test(s)) return 'pa'; if (/[\u0900-\u097F]/.test(s)) return 'hi'; if (/[\u0B80-\u0BFF]/.test(s)) return 'ta';
   if (/[\u0C00-\u0C7F]/.test(s)) return 'te'; if (/[\uAC00-\uD7AF]/.test(s)) return 'ko';
   for (const k in TL) if (TL[k].test(l)) return k;
@@ -1698,10 +1723,83 @@ function tasteQueries(G, P, t, prem) {
   if (t.author) out.push(`${t.author} songs`);
   return [...new Set(out)].slice(0, 5);
 }
+/* which VERSION a song is: '' = the normal song. Autoplay stays with the version the person chose */
+function verOf(x) {
+  const t = String((x && (x.raw || x.title)) || '').toLowerCase();
+  return /lo-?\s?fi/.test(t) ? 'lofi' : /slowed|reverb/.test(t) ? 'slowed' : /re-?mix/.test(t) ? 'remix' : /sped\s?up|nightcore/.test(t) ? 'sped up' : '';
+}
+/* many songs stitched into one video */
+const MIXUP = /non[\s-]*stop|mash[\s-]*up|mix[\s-]*up|mega[\s-]*mix|medley|juke\s?box|back\s?to\s?back|all songs|\bsongs\b.*\b(collection|playlist|hits|mix)\b|\b(collection|playlist|best of|top \d+)\b|\bsongs\s*(19|20)\d\d\b|\b(19|20)\d\d\s*songs\b|\bmix\s*(19|20)\d\d\b/;
+/* 2 = official upload, 1 = normal upload, 0 = not a proper song (status, mix-up, fan edit ...) */
+function officialTier(x, ver) {
+  const t = String(x.raw || x.title || '').toLowerCase(), a = String(x.author || '').toLowerCase(), d = +x.duration || 0;
+  if (MIXUP.test(t) || /\bstatus\b|#?shorts\b|reaction|tutorial|teaser|trailer|\(live|live (at|from|performance)/.test(t)) return 0;
+  if (ver ? verOf(x) !== ver : isFakeSong(x, '')) return 0;   // a remix / lofi listener gets only that; everyone else gets none of them
+  if (d && (d < 80000 || d > 540000)) return 0;
+  return /(vevo|-\s*topic|official)\s*$/.test(a) || /official/.test(t) || /records|music|series|saregama|sony|\bzee\b|\btips\b|\byrf\b|universal|warner/.test(a) ? 2 : 1;
+}
+/* FAVOURITES: songs the person really listens to (30 s, two times or more) */
+const favGet = () => jget('lm-fav', {}) || {};
+function favSave(F) { const k = Object.keys(F); if (k.length > 300) for (const x of k.sort((a, b) => F[a].n - F[b].n).slice(0, k.length - 300)) delete F[x]; store.set('lm-fav', JSON.stringify(F)) }
+function favAdd(t) {
+  try { const F = favGet(), k = songBase(t.title) || lyKey(t), e = F[k] || (F[k] = { n: 0 }); e.n++; e.s = nt(t); e.L = langOf(t); e.used = seedNo(); favSave(F) } catch (e) {}
+}
+/* at most `max` favourites; a favourite already used comes back only after the person has changed songs twice */
+function favPick(G, taken, max, ver) {
+  const F = favGet(), now = seedNo();
+  const got = Object.entries(F).filter(([k, e]) => e.n >= 2 && e.s && e.L === G.lang && now - e.used >= 2 && !taken.has(k) && verOf(e.s) === (ver || '') && !MIXUP.test(String(e.s.raw || e.s.title).toLowerCase()) && energyOk(e.s, G, 3))
+    .sort((a, b) => (b[1].n + Math.random() * 2) - (a[1].n + Math.random() * 2)).slice(0, max);
+  for (const [k] of got) F[k].used = now;
+  if (got.length) favSave(F);
+  return got.map(([, e]) => Object.assign({}, e.s));
+}
+/* a song that is not purely romantic must not turn the whole list romantic: then at most 1 love song in 5 */
+function moodCap(list, seed) {
+  const m = tMoodL(seed); if (m.love && !m.hype && !m.party) return list;
+  const out = [], later = [];
+  for (const x of list) { const v = tMoodL(x); if (v.love && !v.hype && !v.party && out.filter(y => { const w = tMoodL(y); return w.love && !w.hype && !w.party }).length >= Math.floor((out.length + 1) / 5)) later.push(x); else out.push(x) }
+  return out.length >= 6 ? out : out.concat(later);
+}
+/* order: first list of a new song = trending / popular on top; then similar songs with 1-2 favourites in between */
+function composeMix(similar, trend, favs, first) {
+  const key = x => songBase(x.title), seen = new Set();
+  const uniq = l => l.filter(x => { const k = key(x); if (seen.has(k)) return false; seen.add(k); return true });
+  const fv = uniq(favs), head = uniq(trend).slice(0, first ? 6 : 4), rest = uniq(similar).slice(0, 14 - head.length - fv.length);
+  const out = first ? head.concat(rest) : rest.slice();
+  if (!first) head.forEach((x, i) => out.splice(Math.min(out.length, 3 + i * 5), 0, x));
+  fv.forEach((x, i) => out.splice(Math.min(out.length, 4 + i * 6), 0, x));
+  return out;
+}
+/* REAL CHART: what is selling / trending on Apple right now (free, no key). Refreshed every 6 hours. */
+const CHART = { pa: ['in', /punjabi/i], hi: ['in', /bollywood|hindi|indian pop/i], ta: ['in', /tamil/i], te: ['in', /telugu/i], en: ['us', /pop|hip.?hop|rap|r&b|rock|dance|country|alternative|electronic/i], ko: ['kr', /k-?pop/i], es: ['mx', /latin|latino|urbano/i] };
+async function chartList(lang) {
+  const c = CHART[lang]; if (!c) return [];
+  const old = jget('lm-chart-' + lang, null); if (old && Date.now() - old.t < 6 * 3600e3) return old.l;
+  try {
+    const r = await Promise.race([fetch(`https://itunes.apple.com/${c[0]}/rss/topsongs/limit=200/json`), new Promise((_, no) => setTimeout(() => no(new Error('slow')), 6000))]);
+    const l = arr((await r.json()).feed.entry).filter(e => c[1].test(e.category.attributes.label))
+      .map(e => ({ name: e['im:name'].label, artist: e['im:artist'].label, date: Date.parse((e['im:releaseDate'] || {}).label) || 0 }));
+    if (l.length) store.set('lm-chart-' + lang, JSON.stringify({ t: Date.now(), l }));
+    return l;
+  } catch (e) { return old ? old.l : [] }
+}
+/* chart songs as playable songs: not heard yet, released in the last 2 years, newest chart places first */
+async function chartSongs(lang, want, keep) {
+  const fresh = (await chartList(lang)).filter(c => (!c.date || Date.now() - c.date < 2 * 365 * 864e5) && !PLAYED.k.has(songBase(c.name))).slice(0, want + 3);
+  const got = await Promise.all(fresh.map(async c => {
+    try {
+      const d = await api('/api/music/search?query=' + encodeURIComponent(`${c.name} ${c.artist}`)), name = songBase(c.name);
+      return arr(d.songs).map(nt).filter(x => (' ' + songBase(x.raw) + ' ' + songBase(x.title) + ' ').includes(' ' + name + ' ') && keep(x)).sort((a, b) => officialTier(b, '') - officialTier(a, ''))[0];
+    } catch (e) { return null }
+  }));
+  const out = got.filter(Boolean).slice(0, want); out.forEach(x => langPut(x, lang));
+  return out;
+}
+let MIX = { seed: -1, round: 0 };
 async function moreLikeThis(level) {
   level = +level || 0; const wide = level >= 2;   // v25.16: level 0-1 strict gate, 2 = language only, 3 = anything (last resort)
   if (albOnly()) return false;   // v25.5: album mode - nothing from outside the album
-  if (!netFree()) return false;  // v23.8-fix4: the playing song keeps the connection until it is buffered
+  if (S.queue.length - S.qi > 2 && !netFree()) return false;  // wait for the buffer ONLY while songs are still queued, never when the music would stop
   // FIX: cooldown to prevent autoplay from spamming the queue with unrelated/repeated songs
   const now = Date.now();
   if (loadingMore || !navigator.onLine || now - lastMoreMs < MORE_COOLDOWN_MS) return false;
@@ -1711,12 +1809,14 @@ async function moreLikeThis(level) {
     const seen = new Set(S.queue.map(x => x.uri || fb(x)));
     const seenTitles = new Set(S.queue.map(x => x.title || '').concat(jget('lm-hist', []).map(h => h.t || '')).concat([t.title || '']));
     const ids = [...new Set(S.queue.map(x => ytId(x)).filter(Boolean).concat([...PLAYED.u].filter(x => /^[\w-]{11}$/.test(x))))].slice(-60).join(',');
+    const ver = verOf(seedGet(t)), era0 = tEra(seedGet(t)), minEra = era0 < 0 ? 2 : era0;   // a new (or unmarked) song is never followed by old ones
     const keep = x => {
+      { const e = tEra(x); if (e >= 0 && e < minEra) return false }
       if (seen.has(x.uri || fb(x))) return false;
-      if (isFakeSong(x, t.title)) return false;
       if (hideGet().includes(x.uri || fb(x))) return false;
       if (isDupTitle(x, seenTitles)) return false;
-      if (playedHas(x)) return false;   // v24.3: played before = never again
+      if (playedHas(x)) return false;   // v24.3: played before = never again (favourites come back through favPick)
+      if (!officialTier(x, ver)) return false;
       return true;
     };
     let fresh = [];
@@ -1731,7 +1831,13 @@ async function moreLikeThis(level) {
       // the app chooses the next songs itself: its own searches from the language, mood, era and artist of the playing song
       const eq = energyQueries(G), ln = TLN[G.lang] || '';
       const own = [seed.author ? `${seed.author} songs` : '', seed.author ? `${ln} songs like ${seed.author}`.trim() : ''];
-      const qs = [...new Set(own.concat(eq, tasteQueries(G, P, t, true)).filter(q => q && (E === 0 || !/\b(sad|lofi|chill)\b/.test(q))))].slice(0, 7);
+      if (MIX.seed !== seedNo()) MIX = { seed: seedNo(), round: 0 };
+      const first = MIX.round === 0, yr = new Date().getFullYear(), a = seed.author || '';
+      const more = [a && `${a} hits official`, `${ln} new songs ${yr}`, `songs like ${seed.title || ''}`, `${ln} superhit songs`, a && `${a} latest songs`, `best ${ln} songs ${yr - 1}`, `${ln} popular artists songs`].filter(Boolean);
+      const at = (MIX.round * 3) % more.length, turn = more.slice(at).concat(more.slice(0, at));   // every round asks different questions, so the list never runs dry
+      const qs = [...new Set((first ? own : []).concat(turn.slice(0, 3), eq, tasteQueries(G, P, t, true), own).map(q => String(q || '').trim()).filter(q => q && (E === 0 || !/\b(sad|lofi|chill)\b/.test(q))).map(q => ver ? `${q} ${ver}` : q))].slice(0, 8);
+      const tq = ln ? [`${ln} trending ${ver} songs ${yr}`, `most popular ${ln} ${ver} songs official`].map(q => q.replace(/\s+/g, ' ')) : [];
+      const trendJob = Promise.all(tq.map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
       const rs = await Promise.all(qs.map(qq => api('/api/music/search?query=' + encodeURIComponent(qq)).catch(() => null)));
       let pool = [];
       rs.forEach((d2, qn) => { if (!d2) return; const sr = arr(d2.songs).map(nt); sr.forEach((x, i) => { x._r = i + (qn < 2 ? 0 : 8); if (eq.includes(qs[qn])) x._e = E }); artObserve(sr); pool = pool.concat(sr.filter(keep)) });
@@ -1742,7 +1848,18 @@ async function moreLikeThis(level) {
       if (!prem) { const n = {}; fresh = fresh.filter(x => { const a = tArt(x.author); return (n[a] = (n[a] || 0) + 1) <= 4 }) }
       if (prem) { try { await lyricsRerank(fresh, t, P) } catch (e) {} try { fresh = tasteRank(fresh, P, t) } catch (e) {} }
       fresh = aiRank(fresh.filter(x => energyOk(x, G, level)));   // again: lyrics read just now may show a song is sad
-      fresh = fresh.sort((a, b) => (energyOf(b) === E) - (energyOf(a) === E)).slice(0, 14);
+      fresh = fresh.sort((a, b) => (energyOf(b) === E) - (energyOf(a) === E));
+      if (fresh.length < 8 && level < 2) { const have = new Set(fresh.map(x => x.uri || fb(x))); fresh = fresh.concat(pool.filter(x => !have.has(x.uri || fb(x)) && gateOk(x, G, 2))) }   // too few: a little wider, same language
+      fresh = fresh.sort((a, b) => officialTier(b, ver) - officialTier(a, ver));
+      { const off = fresh.filter(x => officialTier(x, ver) === 2); if (off.length >= 6) fresh = off }   // enough official songs: ONLY those
+      let trend = [], hot = [];
+      if (!ver && minEra === 2 && G.lang) { try { hot = (await chartSongs(G.lang, first ? 6 : 4, keep)).filter(x => energyOk(x, G, 3)) } catch (e) {} }
+      try { for (const d3 of await trendJob) if (d3) trend = trend.concat(arr(d3.songs).map(nt).filter(keep)) } catch (e) {}
+      await langResolve(trend.filter(x => langOf(x) === '?'));
+      trend = oneEach(trend).filter(x => langOf(x) === G.lang && energyOk(x, G, 3)).sort((a, b) => officialTier(b, ver) - officialTier(a, ver));
+      const taken = new Set(S.queue.slice(S.qi).concat(t).map(x => songBase(x.title)));
+      fresh = composeMix(moodCap(fresh, seed), hot.concat(trend), G.lang ? favPick(G, taken, 2, ver).filter(x => { const e = tEra(x); return e < 0 || e >= minEra }) : [], first);
+      if (fresh.length) MIX.round++;
     } catch (e) {}
     if (!fresh.length) {   // older server: search for the SONG itself (never for the trending / search page it was opened from)
       for (const qq of (wide ? [`${t.author} best songs`, `${t.author} new songs`, `top songs like ${t.title}`, `${t.title}`] : [`${t.title} ${t.author}`, `${t.author} songs`, `${t.author} hits`])) {
@@ -1883,6 +2000,7 @@ au.addEventListener('timeupdate', () => {
   if (au.duration > 0 && isFinite(au.duration) && au.duration - au.currentTime <= preAt() + 1) preloadNext();
   if (navigator.onLine && Date.now() - lastWarmChk > (document.hidden ? 15000 : 4000)) {   // v24.6 lag fix: background = checked every 15 s, and the next song is fetched only in the last 60 s of this one
     lastWarmChk = Date.now();
+    if (document.hidden && S.queue.length - S.qi <= 4) moreLikeThis();   // screen off: keep filling the queue
     if (document.hidden) { if (au.duration > 0 && au.duration - au.currentTime <= 30) warmAhead(); return }   // v25.4: background = only a tiny 'get ready' ping in the last 30 s
     if (S.queue.length - S.qi <= 4) moreLikeThis(); warmAhead()
   }
@@ -4375,7 +4493,7 @@ function nativeSync(force) {
   const k = t ? [t.title, t.author, S.playing ? 1 : 0, liked ? 1 : 0, S.shuf ? 1 : 0, (typeof spd === 'function' ? spd() : 1), artKey(t), posDue ? 1 : 0].join('|') : '';
   if (k === lastNat && !force) return; lastNat = k;
   if (posDue) lastPosSync = now;
-  const x = t ? JSON.stringify({ akey: artKey(t), thumb: withMt(art(t)), thumb2: withMt(artHi(t)), art: (ART.key === artKey(t) && ART.sent !== ART.key ? (ART.sent = ART.key, ART.data) : ''), pos: Math.round((au.currentTime || 0) * 1000), dur: (isFinite(au.duration) && au.duration > 0) ? Math.round(au.duration * 1000) : (t.duration || 0), liked, shuf: !!S.shuf, speed: (typeof spd === 'function' ? spd() : 1) }) : '';
+  const x = t ? JSON.stringify({ raw: t.raw || '', akey: artKey(t), thumb: withMt(art(t)), thumb2: withMt(artHi(t)), art: (ART.key === artKey(t) && ART.sent !== ART.key ? (ART.sent = ART.key, ART.data) : ''), pos: Math.round((au.currentTime || 0) * 1000), dur: (isFinite(au.duration) && au.duration > 0) ? Math.round(au.duration * 1000) : (t.duration || 0), liked, shuf: !!S.shuf, speed: (typeof spd === 'function' ? spd() : 1) }) : '';
   try { bridge.nowPlaying(t ? t.title : '', t ? t.author : '', !!S.playing, x) } catch (e) {}
 }
 window.lmCmd = c => {          // lock screen + notification buttons (the Android MediaSession sends these)
