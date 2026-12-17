@@ -1499,14 +1499,10 @@ public final class PlaybackService extends Service {
             if (width <= 0 || height <= 0) {
                 return bitmap;
             }
-            // the WHOLE picture inside a square (dark bars for wide pictures): nothing is ever cut
-            Bitmap out = Bitmap.createBitmap(i, i, Bitmap.Config.ARGB_8888);
-            android.graphics.Canvas c = new android.graphics.Canvas(out);
-            c.drawColor(0xFF0B0B10);
-            float k = Math.min((float) i / width, (float) i / height);
-            float w = width * k, h = height * k;
-            c.drawBitmap(bitmap, null, new android.graphics.RectF((i - w) / 2, (i - h) / 2, (i + w) / 2, (i + h) / 2), new android.graphics.Paint(2));
-            return out;
+            // fill the whole square from the middle of the picture (like the Now Playing screen): no bars
+            int min = Math.min(width, height);
+            Bitmap cut = Bitmap.createBitmap(bitmap, (width - min) / 2, (height - min) / 2, min, min);
+            return Bitmap.createScaledBitmap(cut, i, i, true);
         } catch (Throwable th) {
             Log.w(TAG, "cover crop failed", th);
             return bitmap;
