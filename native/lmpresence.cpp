@@ -113,15 +113,16 @@ Java_com_legacymusic_app_DiscordPresence_nSetActivity(JNIEnv* e, jclass, jstring
         a.SetTimestamps(ts);
     }
     std::string img = S(e, image);
-    {   // big picture + the third line of the card ("Legacy Music owned by Lord Diablo")
+    {   // big picture + the third line of the card: only "Legacy Music" (v25.21; "owned by" is shown when the app is opened)
         discordpp::ActivityAssets as;
         if (!img.empty()) as.SetLargeImage(img);
-        as.SetLargeText("Legacy Music owned by Lord Diablo");
+        as.SetLargeText("Legacy Music");
         a.SetAssets(as);
     }
     std::string su = S(e, songUrl), mu = S(e, mainUrl);
     if (!su.empty()) { discordpp::ActivityButton b1; b1.SetLabel("Play on Legacy Music"); b1.SetUrl(su); a.AddButton(b1); }
-    if (!mu.empty()) { discordpp::ActivityButton b2; b2.SetLabel("Listen Along"); b2.SetUrl(mu); a.AddButton(b2); }
+    // v25.21: no more "Listen Along" button; the second button (mainUrl = the song link with &alb=1) opens the song's album
+    if (!mu.empty()) { discordpp::ActivityButton b2; b2.SetLabel("\xF0\x9F\x92\xBF Album"); b2.SetUrl(mu); a.AddButton(b2); }
     gClient->UpdateRichPresence(std::move(a), [](discordpp::ClientResult r) {
         LOG("UpdateRichPresence: %s %s", r.Successful() ? "ok" : "FAILED", r.Successful() ? "" : r.Error().c_str());
         cb_str("onPresence", r.Successful() ? "" : r.Error(), "", r.Successful() ? 1 : 0);
